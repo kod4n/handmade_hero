@@ -88,6 +88,7 @@ struct GameState {
     CameraMode camera_mode;    // what camera_pos eases toward; ActionDown toggles it
     Vec2 camera_vel;           // meters per second, of the easing spring
     f32 debug_zoom;            // render scale; < 1 zooms out to inspect the map
+    bool debug_show_chunks;    // outline the world chunks; ActionLeft toggles it
     // Entity indices. Slot 0 is reserved and never used, so 0 means "none".
     u32 camera_entity_index;                             // who the camera tracks, low entity index
     u32 player_index_for_controller[k_max_controllers];  // set when Start joins, low entity indexes

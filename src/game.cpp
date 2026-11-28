@@ -304,6 +304,10 @@ extern "C" void game_render(
         if (pressed(Action::ActionDown)) {
             state->camera_mode = state->camera_mode == CameraMode::Room ? CameraMode::Follow : CameraMode::Room;
         }
+        // ActionLeft (left arrow) toggles the world chunk outlines.
+        if (pressed(Action::ActionLeft)) {
+            state->debug_show_chunks = !state->debug_show_chunks;
+        }
 
         // Each controller drives its own player. One that has none yet
         // joins by pressing Start (C), which spawns a new player.
@@ -519,6 +523,39 @@ extern "C" void game_render(
             case EntityType::None:
                 break;
             }
+        }
+    }
+
+    // Debug: the world chunk grid, k_chunk_dim tiles apart, over the whole
+    // screen. The lines through the origin (chunk 0's left and bottom edges)
+    // are thicker. Edges go through corner_on_screen, so they land exactly on
+    // tile edges.
+    if (state->debug_show_chunks) {
+        const f32 tile_px = m2p * world.tile_side_in_meters;
+        // Tiles from the camera to the screen edge, plus one for the camera's
+        // offset within its tile.
+        const i32 cols = static_cast<i32>(ceilf(screen_center.x / tile_px)) + 1;
+        const i32 rows = static_cast<i32>(ceilf(screen_center.y / tile_px)) + 1;
+        const i32 chunk_dim = static_cast<i32>(k_chunk_dim);
+        const f32 width = buffer.size_vec().x;
+        const f32 height = buffer.size_vec().y;
+        constexpr Color chunk_color = {.r = 0.3f, .g = 0.85f, .b = 1.0f};
+
+        // >> floors, so these are the chunks holding the leftmost and
+        // rightmost visible tiles; their far edges close the grid.
+        const i32 first_cx = (camera.abs_tile.x - cols) >> k_chunk_shift;
+        const i32 last_cx = (camera.abs_tile.x + cols) >> k_chunk_shift;
+        for (i32 cx = first_cx; cx <= last_cx + 1; cx++) {
+            const f32 x = corner_on_screen(cx * chunk_dim - camera.abs_tile.x, 0).x;
+            const f32 half = cx == 0 ? 1.5f : 0.5f;  // pixels
+            render_rect(buffer, {x - half, 0.0f}, {x + half, height}, chunk_color);
+        }
+        const i32 first_cy = (camera.abs_tile.y - rows) >> k_chunk_shift;
+        const i32 last_cy = (camera.abs_tile.y + rows) >> k_chunk_shift;
+        for (i32 cy = first_cy; cy <= last_cy + 1; cy++) {
+            const f32 y = corner_on_screen(0, cy * chunk_dim - camera.abs_tile.y).y;
+            const f32 half = cy == 0 ? 1.5f : 0.5f;
+            render_rect(buffer, {0.0f, y - half}, {width, y + half}, chunk_color);
         }
     }
 
