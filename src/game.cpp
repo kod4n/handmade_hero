@@ -2,10 +2,10 @@
 #include <cmath>
 #include "platform.h"
 #include "render.h"
-#include "tile.h"
+#include "world.h"
 #include "vec.h"
 #include "random.h"
-#include "tile.cpp"
+#include "world.cpp"
 #include "entity.cpp"
 #include "render.cpp"
 #include "asset.cpp"
@@ -77,10 +77,13 @@ static Vec2 camera_area_half_size(const World& world) {
     return 0.5f * world.tile_side_in_meters * tile_area;
 }
 
-// Whether a point rel (meters from the camera) is in that area.
+// Whether a point rel (meters from the camera) is in that area. Half-open,
+// like a tile, so it holds exactly 3x3 rooms' worth of tile centers (51x27)
+// wherever the camera is; a closed box would take in an extra row and column
+// when the camera sits exactly on a tile corner.
 static bool in_camera_area(const World& world, Vec2 rel) {
     const Vec2 half_size = camera_area_half_size(world);
-    return fabsf(rel.x) <= half_size.x && fabsf(rel.y) <= half_size.y;
+    return -half_size.x <= rel.x && rel.x < half_size.x && -half_size.y <= rel.y && rel.y < half_size.y;
 }
 
 // The only place camera_pos changes. High positions are relative to the
@@ -544,7 +547,7 @@ extern "C" void game_render(
 // short of screen_count.
 //
 // Everything it makes is an entity, one per tile: walls (add_wall) and
-// stairs (add_stairs). Nothing is written to the tile map. Outside the
+// stairs (add_stairs). Nothing is stored in the world's chunks yet. Outside the
 // screens there are no entities, so nothing there blocks; that's fine because
 // every screen is walled in, with doors only between consecutive screens on
 // the path, and the last screen has no exit.

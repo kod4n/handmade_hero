@@ -1,11 +1,11 @@
-// Tests for src/tile.cpp. Built as part of tests/main.cpp; the includes are here
+// Tests for src/world.cpp. Built as part of tests/main.cpp; the includes are here
 // so clangd can make sense of this file on its own.
 
 #include "test.h"
 #include "test_support.h"
 #include "defer.h"
 #include "random.h"
-#include "tile.cpp"
+#include "world.cpp"
 
 using namespace hh;
 
@@ -95,32 +95,27 @@ TEST(world_pos_offset_tiny_negative_stays_canonical) {
 TEST(world_pos_offset_left_of_zero_goes_negative) {
     World* world = make_world();
     defer(std::free(world));
-    Arena arena = make_test_arena();
-    set_tile_value(arena, *world, 0, 0, 0, k_tile_empty);
 
     WorldPosition pos = world_pos_offset(*world, {.tile_rel = {0.5f, 0.5f}}, {-1.0f, 0.0f});
     CHECK_EQ(pos.abs_tile.x, -1);
     CHECK_NEAR(pos.tile_rel.x, 0.9f, 1e-5f);
-    // Nothing written there yet, so no chunk.
-    CHECK(!is_world_pos_walkable(*world, pos));
-
-    // Once written, tile -1 is walkable like any other.
-    set_tile_value(arena, *world, -1, 0, 0, k_tile_empty);
-    CHECK(is_world_pos_walkable(*world, pos));
+    CHECK(is_canonical(*world, pos));
 }
 
 TEST(negative_tiles_get_their_own_chunks) {
     World* world = make_world();
     defer(std::free(world));
     Arena arena = make_test_arena();
-    set_tile_value(arena, *world, -1, -1, 0, k_tile_wall);
-    set_tile_value(arena, *world, 15, 15, 0, k_tile_empty);  // same low bits, chunk 0
 
-    u32 value = 0;
-    CHECK(get_tile_value(*world, -1, -1, 0, value));
-    CHECK_EQ(value, k_tile_wall);
-    CHECK(get_tile_value(*world, 15, 15, 0, value));
-    CHECK_EQ(value, k_tile_empty);
+    // Tile (-1, -1) and tile (15, 15) share their low bits but not a chunk.
+    const ChunkPosition neg = get_chunk_position(-1, -1, 0);
+    const ChunkPosition pos = get_chunk_position(15, 15, 0);
+    WorldChunk* neg_chunk = get_world_chunk(*world, neg.chunk_x, neg.chunk_y, neg.chunk_z, &arena);
+    WorldChunk* pos_chunk = get_world_chunk(*world, pos.chunk_x, pos.chunk_y, pos.chunk_z, &arena);
+    CHECK(neg_chunk != nullptr && pos_chunk != nullptr && neg_chunk != pos_chunk);
+    CHECK_EQ(neg_chunk->chunk_x, -1);
+    CHECK_EQ(neg_chunk->chunk_y, -1);
+    CHECK(get_world_chunk(*world, -1, -1, 0) == neg_chunk);
 }
 
 TEST(random_walk_stays_canonical_and_tracks_distance) {
@@ -178,102 +173,75 @@ TEST(world_pos_diff_is_signed) {
     CHECK_NEAR(world_pos_diff(*world, other_level, a).x, 0.0f, 0.0f);
 }
 
-TEST(tile_chunk_lookup_does_not_allocate) {
+TEST(world_chunk_lookup_does_not_allocate) {
     World* world = make_world();
     defer(std::free(world));
     Arena arena = make_test_arena();
 
-    CHECK(get_tile_chunk(*world, 1, 2, 3) == nullptr);
+    CHECK(get_world_chunk(*world, 1, 2, 3) == nullptr);
     CHECK_EQ(arena.used, 0);
 
-    TileChunk* created = get_tile_chunk(*world, 1, 2, 3, &arena);
+    // A head slot is claimed in place, so creating it allocates nothing.
+    WorldChunk* created = get_world_chunk(*world, 1, 2, 3, &arena);
     CHECK(created != nullptr);
-    const u64 used = arena.used;
+    CHECK_EQ(arena.used, 0);
+    CHECK(created->in_use);
+    CHECK_EQ(created->chunk_x, 1);
+    CHECK_EQ(created->chunk_y, 2);
+    CHECK_EQ(created->chunk_z, 3);
+    // It starts with an empty entity block.
+    CHECK_EQ(created->first_block.entity_count, 0);
+    CHECK(created->first_block.next == nullptr);
 
-    // Found again with or without an arena, without allocating more.
-    CHECK(get_tile_chunk(*world, 1, 2, 3) == created);
-    CHECK(get_tile_chunk(*world, 1, 2, 3, &arena) == created);
-    CHECK_EQ(arena.used, used);
-
-    bool all_uninitialized = true;
-    for (u32 i = 0; i < k_chunk_dim * k_chunk_dim; i++) {
-        all_uninitialized = all_uninitialized && created->tiles[i] == k_tile_uninitialized;
-    }
-    CHECK(all_uninitialized);
+    // Found again with or without an arena.
+    CHECK(get_world_chunk(*world, 1, 2, 3) == created);
+    CHECK(get_world_chunk(*world, 1, 2, 3, &arena) == created);
+    CHECK_EQ(arena.used, 0);
 }
 
-TEST(tile_chunk_hash_collisions_chain) {
+TEST(world_chunk_at_origin_is_found) {
+    World* world = make_world();
+    defer(std::free(world));
+    Arena arena = make_test_arena();
+
+    // A zeroed slot already has coordinate (0, 0, 0); in_use is what tells
+    // an unused slot from the origin chunk.
+    CHECK(get_world_chunk(*world, 0, 0, 0) == nullptr);
+    WorldChunk* origin = get_world_chunk(*world, 0, 0, 0, &arena);
+    CHECK(origin == &world->chunk_hash[0]);
+    CHECK(get_world_chunk(*world, 0, 0, 0) == origin);
+}
+
+TEST(world_chunk_hash_collisions_chain) {
     World* world = make_world();
     defer(std::free(world));
     Arena arena = make_test_arena();
 
     // hash = x * 19 + y * 7 + z * 3: all three of these hash to 133.
-    TileChunk* a = get_tile_chunk(*world, 7, 0, 0, &arena);
-    TileChunk* b = get_tile_chunk(*world, 0, 19, 0, &arena);
+    WorldChunk* a = get_world_chunk(*world, 7, 0, 0, &arena);
+    WorldChunk* b = get_world_chunk(*world, 0, 19, 0, &arena);
     CHECK(a != nullptr && b != nullptr && a != b);
     CHECK(&world->chunk_hash[133] == a);
-    CHECK(world->chunk_hash[133].next == b);
+    CHECK(world->chunk_hash[133].next_in_hash == b);
 
-    CHECK(get_tile_chunk(*world, 7, 0, 0) == a);
-    CHECK(get_tile_chunk(*world, 0, 19, 0) == b);
+    CHECK(get_world_chunk(*world, 7, 0, 0) == a);
+    CHECK(get_world_chunk(*world, 0, 19, 0) == b);
 
     // Same slot, not in the chain.
     const u64 used = arena.used;
-    CHECK(get_tile_chunk(*world, 0, 1, 42) == nullptr);
+    CHECK(get_world_chunk(*world, 0, 1, 42) == nullptr);
     CHECK_EQ(arena.used, used);
 
     // Collide only after masking, and differ in just one coordinate, so
     // matching has to compare each of x, y and z.
-    TileChunk* origin = get_tile_chunk(*world, 0, 0, 0, &arena);
-    TileChunk* far_x = get_tile_chunk(*world, 4096, 0, 0, &arena);
-    TileChunk* far_y = get_tile_chunk(*world, 0, 4096, 0, &arena);
-    TileChunk* far_z = get_tile_chunk(*world, 0, 0, 4096, &arena);
+    WorldChunk* origin = get_world_chunk(*world, 0, 0, 0, &arena);
+    WorldChunk* far_x = get_world_chunk(*world, 4096, 0, 0, &arena);
+    WorldChunk* far_y = get_world_chunk(*world, 0, 4096, 0, &arena);
+    WorldChunk* far_z = get_world_chunk(*world, 0, 0, 4096, &arena);
     CHECK(origin != far_x && origin != far_y && origin != far_z);
     CHECK(far_x != far_y && far_y != far_z && far_x != far_z);
-    CHECK(get_tile_chunk(*world, 0, 0, 0) == origin);
-    CHECK(get_tile_chunk(*world, 4096, 0, 0) == far_x);
-    CHECK(get_tile_chunk(*world, 0, 4096, 0) == far_y);
-    CHECK(get_tile_chunk(*world, 0, 0, 4096) == far_z);
-}
-
-TEST(tile_values_and_walkability) {
-    World* world = make_world();
-    defer(std::free(world));
-    Arena arena = make_test_arena();
-
-    // No chunk: false, and value is left alone.
-    u32 value = 12345;
-    CHECK(!get_tile_value(*world, 20, 3, 0, value));
-    CHECK_EQ(value, 12345);
-    CHECK(!is_tile_walkable(*world, 20, 3, 0));
-
-    set_tile_value(arena, *world, 20, 3, 0, k_tile_wall);
-    CHECK(get_tile_value(*world, 20, 3, 0, value));
-    CHECK_EQ(value, k_tile_wall);
-    CHECK(!is_tile_walkable(*world, 20, 3, 0));
-
-    // Same chunk, never written.
-    CHECK(get_tile_value(*world, 21, 3, 0, value));
-    CHECK_EQ(value, k_tile_uninitialized);
-    CHECK(!is_tile_walkable(*world, 21, 3, 0));
-
-    // Same x and y on another level is a different chunk.
-    CHECK(!get_tile_value(*world, 20, 3, 1, value));
-
-    set_tile_value(arena, *world, 22, 3, 0, k_tile_empty);
-    set_tile_value(arena, *world, 23, 3, 0, k_tile_stairs_up);
-    set_tile_value(arena, *world, 24, 3, 0, k_tile_stairs_down);
-    CHECK(is_tile_walkable(*world, 22, 3, 0));
-    CHECK(is_tile_walkable(*world, 23, 3, 0));
-    CHECK(is_tile_walkable(*world, 24, 3, 0));
-
-    // Overwriting.
-    set_tile_value(arena, *world, 20, 3, 0, k_tile_empty);
-    CHECK(is_tile_walkable(*world, 20, 3, 0));
-
-    // The WorldPosition overload reads the same tile.
-    const WorldPosition pos = {.abs_tile = {.x = 23, .y = 3, .z = 0}, .tile_rel = {0.5f, 0.0f}};
-    CHECK(get_tile_value(*world, pos, value));
-    CHECK_EQ(value, k_tile_stairs_up);
-    CHECK(is_world_pos_walkable(*world, pos));
+    CHECK(get_world_chunk(*world, 0, 0, 0) == origin);
+    CHECK(get_world_chunk(*world, 4096, 0, 0) == far_x);
+    CHECK(get_world_chunk(*world, 0, 4096, 0) == far_y);
+    CHECK(get_world_chunk(*world, 0, 0, 4096) == far_z);
 }

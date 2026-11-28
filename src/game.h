@@ -3,7 +3,7 @@
 #include "platform.h"  // IWYU pragma: export
 #include "types.h"
 #include "arena.h"
-#include "tile.h"
+#include "world.h"
 #include "render.h"
 #include <numbers>
 
@@ -71,12 +71,15 @@ struct MoveResult {
 
 // Walls become entities: about 46 per screen (a 17x9 border less its doors),
 // so ~4,600 for the 100 generated screens, plus players. At 52 bytes per
-// LowEntity, GameState comes to ~3.4 MB of the 64 MB main storage.
+// LowEntity, plus the world's chunk hash (4096 * 104 bytes), GameState comes
+// to ~3.8 MB of the 64 MB main storage.
 inline constexpr u32 k_max_entities = 1u << 16;
-// The camera area (a room plus 2 tiles) holds the room's walls and the edges
-// of its neighbors', ~100-150, plus players. make_entity_high asserts if
-// this runs out.
-inline constexpr u32 k_max_high_entities = 2048;
+// The camera area (see in_camera_area) holds exactly 3x3 rooms' worth of tiles,
+// 51x27, wherever the camera is. A room's walls are 17 * 2 + 7 * 2 = 48 tiles,
+// so the area holds at most 9 * 48 = 432 walls. Doors remove 2 walls each (one
+// from each room); stairs add 1 entity per room that has them. Plus players,
+// enemies and the reserved slot 0. make_entity_high asserts if this runs out.
+inline constexpr u32 k_max_high_entities = 512;
 
 // Always the first allocation in Storage::main.
 struct GameState {

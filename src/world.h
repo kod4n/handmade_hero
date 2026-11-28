@@ -20,26 +20,31 @@ inline constexpr u32 k_chunk_dim = 1u << k_chunk_shift;
 inline constexpr u32 k_chunk_mask = k_chunk_dim - 1;
 
 // Chunks live in a hash table keyed on their chunk coordinate and are only
-// allocated once something writes to them, so storage scales with the tiles
-// actually in use rather than with the world's extent.
+// allocated once something is put in them, so storage scales with the parts
+// of the world actually in use rather than with its extent.
 inline constexpr u32 k_chunk_hash_size = 4096;  // must be a power of two
 static_assert((k_chunk_hash_size & (k_chunk_hash_size - 1)) == 0);
 
-// Tile values.
-inline constexpr u32 k_tile_empty = 0;
-inline constexpr u32 k_tile_wall = 1;
-inline constexpr u32 k_tile_uninitialized = 2;  // in an allocated chunk, but never written
-inline constexpr u32 k_tile_stairs_up = 3;      // stepping onto it moves to z + 1
-inline constexpr u32 k_tile_stairs_down = 4;    // stepping onto it moves to z - 1
+// The world stores entities, not tiles: each chunk lists the low entities in
+// it, k_entities_per_block at a time in a chain of blocks. (Nothing fills
+// the blocks yet; entities still live only in GameState::low_entities.)
+inline constexpr u32 k_entities_per_block = 16;
+
+struct WorldEntityBlock {
+    u32 entity_count;
+    u32 low_entity_index[k_entities_per_block];
+    WorldEntityBlock* next;
+};
 
 // z isn't chunked: every level has its own chunks, so chunk_z is the absolute
 // tile z.
-struct TileChunk {
+struct WorldChunk {
+    bool in_use;  // false marks an unused hash slot; every coordinate, (0, 0, 0) included, is valid
     i32 chunk_x;
     i32 chunk_y;
     i32 chunk_z;
-    u32* tiles;       // k_chunk_dim * k_chunk_dim, row-major; null marks an unused slot
-    TileChunk* next;  // next chunk whose coordinate hashes to the same slot
+    WorldEntityBlock first_block;  // inline, so a chunk with few entities needs no more allocation
+    WorldChunk* next_in_hash;      // next chunk whose coordinate hashes to the same slot
 };
 
 // Tiles are square. Game logic works in meters; only rendering converts to
@@ -50,7 +55,7 @@ struct World {
     f32 meters_to_pixels;
     // The first chunk of each chain lives inline; the rest come from the arena.
     // Zeroed memory is an empty table.
-    TileChunk chunk_hash[k_chunk_hash_size];
+    WorldChunk chunk_hash[k_chunk_hash_size];
 };
 
 // World y points up: +y is up, both in tile coordinates and in tile_rel.y.

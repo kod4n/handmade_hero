@@ -2,7 +2,7 @@
 // Entity storage (low/high slots) and movement against walls and other
 // entities. Included by game.cpp and tests/test_entity.cpp.
 #include "game.h"
-#include "tile.cpp"
+#include "world.cpp"
 #include <algorithm>
 #include <cassert>
 #include <cmath>
