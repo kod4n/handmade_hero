@@ -72,8 +72,8 @@ static void init_player(GameState& state, u32 low_index) {
 // kept high: a room plus a margin, so the player isn't demoted while the
 // camera lags behind it in a doorway or in Follow mode.
 static Vec2 camera_area_half_size(const World& world) {
-    constexpr f32 tile_margin = 2.0f;
-    const Vec2 tile_area = {k_screen_tile_cols + 2.0f * tile_margin, k_screen_tile_rows + 2.0f * tile_margin};
+    constexpr f32 tile_scale = 3.0f;
+    const Vec2 tile_area = tile_scale * Vec2{k_screen_tile_cols, k_screen_tile_rows};
     return 0.5f * world.tile_side_in_meters * tile_area;
 }
 
@@ -560,23 +560,35 @@ static void generate_world(GameState& state) {
     // The screen an exit leads to, and the exit it arrives through there.
     auto step = [](Vec3i screen, Exit exit) {
         switch (exit) {
-        case Exit::Right: return screen + Vec3i{1, 0, 0};
-        case Exit::Left: return screen + Vec3i{-1, 0, 0};
-        case Exit::Up: return screen + Vec3i{0, 1, 0};
-        case Exit::Down: return screen + Vec3i{0, -1, 0};
-        case Exit::Stairs: return Vec3i{screen.x, screen.y, 1 - screen.z};
-        case Exit::None: break;
+        case Exit::Right:
+            return screen + Vec3i{1, 0, 0};
+        case Exit::Left:
+            return screen + Vec3i{-1, 0, 0};
+        case Exit::Up:
+            return screen + Vec3i{0, 1, 0};
+        case Exit::Down:
+            return screen + Vec3i{0, -1, 0};
+        case Exit::Stairs:
+            return Vec3i{screen.x, screen.y, 1 - screen.z};
+        case Exit::None:
+            break;
         }
         return screen;
     };
     auto opposite = [](Exit exit) {
         switch (exit) {
-        case Exit::Right: return Exit::Left;
-        case Exit::Left: return Exit::Right;
-        case Exit::Up: return Exit::Down;
-        case Exit::Down: return Exit::Up;
-        case Exit::Stairs: return Exit::Stairs;
-        case Exit::None: break;
+        case Exit::Right:
+            return Exit::Left;
+        case Exit::Left:
+            return Exit::Right;
+        case Exit::Up:
+            return Exit::Down;
+        case Exit::Down:
+            return Exit::Up;
+        case Exit::Stairs:
+            return Exit::Stairs;
+        case Exit::None:
+            break;
         }
         return Exit::None;
     };

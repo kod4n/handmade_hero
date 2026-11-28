@@ -76,7 +76,7 @@ inline constexpr u32 k_max_entities = 1u << 16;
 // The camera area (a room plus 2 tiles) holds the room's walls and the edges
 // of its neighbors', ~100-150, plus players. make_entity_high asserts if
 // this runs out.
-inline constexpr u32 k_max_high_entities = 256;
+inline constexpr u32 k_max_high_entities = 2048;
 
 // Always the first allocation in Storage::main.
 struct GameState {
