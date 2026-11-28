@@ -531,61 +531,98 @@ extern "C" void game_render(
     }
 }
 
-// Generate a path of walled screens across two levels (z 0 and 1).
-// Each screen leaves through a door on its right or top edge, or
-// through stairs to the same screen on the other level, chosen from
-// the random table. The next screen opens the matching door on its
-// left or bottom edge, or the opposite stairs in the same spot. Row 0
-// is the bottom of a screen.
+// Generate a path of walled screens across two levels (z 0 and 1),
+// starting at screen (0, 0) on level 0, the middle of the coordinate space.
+// Each screen leaves through a door on one of its four edges, or through
+// stairs to the same screen on the other level, chosen from the random
+// table. The next screen opens the matching door on the opposite edge, or
+// the opposite stairs in the same spot. Row 0 is the bottom of a screen.
 //
-// The path only moves right or up, starting from screen (0, 0) at the
-// origin, so it can't run back into itself. Two level changes in a row
-// would lead back onto the screen just generated, so stairs are never
-// chosen right after arriving by stairs.
+// The path never enters a screen it already made: only exits into unvisited
+// screens are candidates. (That also rules out taking stairs straight back.)
+// A path can box itself in, with every neighbor visited; it then ends there,
+// short of screen_count.
 //
 // Everything it makes is an entity, one per tile: walls (add_wall) and
 // stairs (add_stairs). Nothing is written to the tile map. Outside the
 // screens there are no entities, so nothing there blocks; that's fine because
-// every screen is walled in, with doors only between screens on the path,
-// and the last screen has no exit.
+// every screen is walled in, with doors only between consecutive screens on
+// the path, and the last screen has no exit.
 static void generate_world(GameState& state) {
     constexpr u32 screen_count = 100;
     constexpr i32 door_col = k_screen_tile_cols / 2;
     constexpr i32 door_row = k_screen_tile_rows / 2;
     constexpr i32 stairs_col = k_screen_tile_cols / 2 + 4;
     constexpr i32 stairs_row = k_screen_tile_rows / 2 + 2;
-    RandomSeries series = {};
-    i32 screen_x = 0;
-    i32 screen_y = 0;
-    i32 screen_z = 0;
-    bool door_left = false;
-    bool door_bottom = false;
-    EntityType arrival_stairs = EntityType::None;  // stairs this screen was entered by, if any
-    for (u32 screen = 0; screen < screen_count; screen++) {
-        bool door_right = false;
-        bool door_top = false;
-        bool take_stairs = false;
-        switch (random_choice(series, arrival_stairs == EntityType::None ? 3 : 2)) {
-        case 0:
-            door_right = true;
-            break;
-        case 1:
-            door_top = true;
-            break;
-        default:
-            take_stairs = true;
-            break;
+
+    // How a screen is left (or, for the next screen, how it was entered).
+    enum class Exit : u8 { None, Right, Left, Up, Down, Stairs };
+    // The screen an exit leads to, and the exit it arrives through there.
+    auto step = [](Vec3i screen, Exit exit) {
+        switch (exit) {
+        case Exit::Right: return screen + Vec3i{1, 0, 0};
+        case Exit::Left: return screen + Vec3i{-1, 0, 0};
+        case Exit::Up: return screen + Vec3i{0, 1, 0};
+        case Exit::Down: return screen + Vec3i{0, -1, 0};
+        case Exit::Stairs: return Vec3i{screen.x, screen.y, 1 - screen.z};
+        case Exit::None: break;
         }
+        return screen;
+    };
+    auto opposite = [](Exit exit) {
+        switch (exit) {
+        case Exit::Right: return Exit::Left;
+        case Exit::Left: return Exit::Right;
+        case Exit::Up: return Exit::Down;
+        case Exit::Down: return Exit::Up;
+        case Exit::Stairs: return Exit::Stairs;
+        case Exit::None: break;
+        }
+        return Exit::None;
+    };
+
+    Vec3i visited[screen_count];
+    u32 visited_count = 0;
+    auto is_visited = [&](Vec3i screen) {
+        for (u32 i = 0; i < visited_count; i++) {
+            if (visited[i] == screen) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    RandomSeries series = {};
+    Vec3i screen = {};
+    Exit entrance = Exit::None;
+    for (u32 screen_index = 0; screen_index < screen_count; screen_index++) {
+        visited[visited_count++] = screen;
+
         // The last screen has no exit: past it is ungenerated space, which
         // has no wall entities, so an open door or stairs there would lead
-        // into the void. (The choice is still drawn, so earlier screens come
-        // out the same.)
-        if (screen == screen_count - 1) {
-            door_right = false;
-            door_top = false;
-            take_stairs = false;
+        // into the void.
+        Exit exit = Exit::None;
+        if (screen_index != screen_count - 1) {
+            Exit candidates[5];
+            u32 candidate_count = 0;
+            for (Exit e : {Exit::Right, Exit::Left, Exit::Up, Exit::Down, Exit::Stairs}) {
+                if (!is_visited(step(screen, e))) {
+                    candidates[candidate_count++] = e;
+                }
+            }
+            if (candidate_count > 0) {
+                exit = candidates[random_choice(series, candidate_count)];
+            }
         }
-        const EntityType departure_stairs = screen_z == 0 ? EntityType::StairsUp : EntityType::StairsDown;
+
+        auto has_door = [&](Exit side) { return entrance == side || exit == side; };
+        const bool door_left = has_door(Exit::Left);
+        const bool door_right = has_door(Exit::Right);
+        const bool door_bottom = has_door(Exit::Down);
+        const bool door_top = has_door(Exit::Up);
+        // Stairs up from level 0, down from level 1, whichever way they're used.
+        const bool has_stairs = has_door(Exit::Stairs);
+        const bool stairs_up = screen.z == 0;
 
         for (i32 row = 0; row < k_screen_tile_rows; row++) {
             for (i32 col = 0; col < k_screen_tile_cols; col++) {
@@ -596,33 +633,22 @@ static void generate_world(GameState& state) {
                 if ((row == 0 && door_bottom) || (row == k_screen_tile_rows - 1 && door_top)) {
                     wall = wall && col != door_col;
                 }
+                const i32 abs_tile_x = screen.x * k_screen_tile_cols + col;
+                const i32 abs_tile_y = screen.y * k_screen_tile_rows + row;
                 // The stairs spot is inside the room, so never a wall.
-                EntityType stairs = EntityType::None;
-                if (col == stairs_col && row == stairs_row) {
-                    stairs = take_stairs ? departure_stairs : arrival_stairs;
-                }
-                const i32 abs_tile_x = screen_x * k_screen_tile_cols + col;
-                const i32 abs_tile_y = screen_y * k_screen_tile_rows + row;
-                if (stairs != EntityType::None) {
-                    add_stairs(state, stairs == EntityType::StairsUp, abs_tile_x, abs_tile_y, screen_z);
+                if (has_stairs && col == stairs_col && row == stairs_row) {
+                    add_stairs(state, stairs_up, abs_tile_x, abs_tile_y, screen.z);
                 } else if (wall) {
-                    add_wall(state, abs_tile_x, abs_tile_y, screen_z);
+                    add_wall(state, abs_tile_x, abs_tile_y, screen.z);
                 }
             }
         }
 
-        door_left = door_right;
-        door_bottom = door_top;
-        arrival_stairs = EntityType::None;
-        if (door_right) {
-            screen_x++;
-        } else if (door_top) {
-            screen_y++;
-        } else {
-            // The other level's screen has stairs leading back here.
-            arrival_stairs = departure_stairs == EntityType::StairsUp ? EntityType::StairsDown : EntityType::StairsUp;
-            screen_z = 1 - screen_z;
+        if (exit == Exit::None) {
+            break;
         }
+        screen = step(screen, exit);
+        entrance = opposite(exit);
     }
 }
 
