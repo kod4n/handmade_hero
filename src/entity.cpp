@@ -1,23 +1,33 @@
 #pragma once
-// Entity storage (low/high slots) and movement against walls and other
-// entities. Included by game.cpp and tests/test_entity.cpp.
 #include "game.h"
+#include "platform.h"
 #include "world.cpp"
 #include <algorithm>
 #include <cassert>
-#include <cmath>
 
 namespace hh {
 
-// Hands out the next low entity slot, cleared. Returns 0 when every slot is taken.
-static u32 add_entity(GameState& state) {
+// Hands out the next low entity slot, cleared apart from its type and
+// position, and files it in the world chunk holding pos. Returns 0 when every
+// slot is taken.
+static u32 add_entity(GameState& state, EntityType type, const WorldPosition& pos) {
     assert(state.low_entity_count >= 1);
     u32 index = 0;
-    if (state.low_entity_count < std::size(state.low_entities)) {
+    if (state.low_entity_count < array_size(state.low_entities)) {
         index = state.low_entity_count++;
-        state.low_entities[index] = {};
+        state.low_entities[index] = {.type = type, .pos = pos};
+        change_entity_location(state.world_arena, state.world, index, nullptr, pos);
     }
     return index;
+}
+
+// The only way a low entity's pos should change once added: it also moves
+// the entity to new_pos's chunk when that's a different one.
+static void set_entity_pos(GameState& state, u32 low_index, const WorldPosition& new_pos) {
+    assert(low_index > 0 && low_index < state.low_entity_count);
+    LowEntity& low = state.low_entities[low_index];
+    change_entity_location(state.world_arena, state.world, low_index, &low.pos, new_pos);
+    low.pos = new_pos;
 }
 
 static Entity get_entity(GameState& state, u32 low_index) {
@@ -72,8 +82,9 @@ static void make_entity_low(GameState& state, u32 low_index) {
 
     const u32 last = --state.high_entity_count;
     if (high_index != last) {
-        state.high_entities[high_index] = state.high_entities[last];
-        state.low_entities[state.high_entities[high_index].low_index].high_index = high_index;
+        auto& slot = state.high_entities[high_index];
+        slot = state.high_entities[last];
+        state.low_entities[slot.low_index].high_index = high_index;
     }
     low.high_index = 0;
 }
@@ -82,18 +93,17 @@ static void make_entity_low(GameState& state, u32 low_index) {
 // centered on it and exactly its size. Returns it, or an empty handle if
 // out of low slots, which asserts (raise k_max_entities).
 static Entity add_tile_entity(GameState& state, EntityType type, i32 abs_tile_x, i32 abs_tile_y, i32 abs_tile_z) {
-    const Entity entity = get_entity(state, add_entity(state));
+    const WorldPosition pos = {
+        .abs_tile = {.x = abs_tile_x, .y = abs_tile_y, .z = abs_tile_z},
+        .tile_rel = tile_center(state.world),
+    };
+    const Entity entity = get_entity(state, add_entity(state, type, pos));
     assert(entity.low);
     if (!entity.low) {
         return entity;
     }
     const f32 side = state.world.tile_side_in_meters;
     LowEntity& low = *entity.low;
-    low.type = type;
-    low.pos = {
-        .abs_tile = {.x = abs_tile_x, .y = abs_tile_y, .z = abs_tile_z},
-        .tile_rel = tile_center(state.world),
-    };
     low.width = side;
     low.height = side;
     low.collision_dim = Vec2::all(side);

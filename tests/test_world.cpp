@@ -23,31 +23,24 @@ static bool is_canonical(const World& world, const WorldPosition& pos) {
     return pos.tile_rel.x >= 0.0f && pos.tile_rel.x < side && pos.tile_rel.y >= 0.0f && pos.tile_rel.y < side;
 }
 
-TEST(chunk_position_splits_bits) {
-    ChunkPosition last_in_chunk = get_chunk_position(15, 15, 3);
-    CHECK_EQ(last_in_chunk.chunk_x, 0);
-    CHECK_EQ(last_in_chunk.tile_x, 15);
-    CHECK_EQ(last_in_chunk.chunk_y, 0);
-    CHECK_EQ(last_in_chunk.tile_y, 15);
-    CHECK_EQ(last_in_chunk.chunk_z, 3);  // z isn't chunked
+TEST(chunk_position_floors_into_chunks) {
+    const ChunkPosition last_in_chunk = get_chunk_position(Vec3i{15, 15, 3});
+    CHECK_EQ(last_in_chunk.chunk.x, 0);
+    CHECK_EQ(last_in_chunk.chunk.y, 0);
+    CHECK_EQ(last_in_chunk.chunk.z, 3);  // z isn't chunked
 
-    ChunkPosition first_in_next = get_chunk_position(16, 33, 0);
-    CHECK_EQ(first_in_next.chunk_x, 1);
-    CHECK_EQ(first_in_next.tile_x, 0);
-    CHECK_EQ(first_in_next.chunk_y, 2);
-    CHECK_EQ(first_in_next.tile_y, 1);
+    const ChunkPosition first_in_next = get_chunk_position(Vec3i{16, 33, 0});
+    CHECK_EQ(first_in_next.chunk.x, 1);
+    CHECK_EQ(first_in_next.chunk.y, 2);
 
     // Negative tiles floor into the chunk below 0.
-    ChunkPosition minus_one = get_chunk_position(-1, -16, -2);
-    CHECK_EQ(minus_one.chunk_x, -1);
-    CHECK_EQ(minus_one.tile_x, 15);
-    CHECK_EQ(minus_one.chunk_y, -1);
-    CHECK_EQ(minus_one.tile_y, 0);
-    CHECK_EQ(minus_one.chunk_z, -2);
+    const ChunkPosition minus_one = get_chunk_position(Vec3i{-1, -16, -2});
+    CHECK_EQ(minus_one.chunk.x, -1);
+    CHECK_EQ(minus_one.chunk.y, -1);
+    CHECK_EQ(minus_one.chunk.z, -2);
 
-    ChunkPosition minus_seventeen = get_chunk_position(-17, 0, 0);
-    CHECK_EQ(minus_seventeen.chunk_x, -2);
-    CHECK_EQ(minus_seventeen.tile_x, 15);
+    const ChunkPosition minus_seventeen = get_chunk_position(Vec3i{-17, 0, 0});
+    CHECK_EQ(minus_seventeen.chunk.x, -2);
 }
 
 TEST(world_pos_offset_carries_into_neighbor_tiles) {
@@ -108,14 +101,12 @@ TEST(negative_tiles_get_their_own_chunks) {
     Arena arena = make_test_arena();
 
     // Tile (-1, -1) and tile (15, 15) share their low bits but not a chunk.
-    const ChunkPosition neg = get_chunk_position(-1, -1, 0);
-    const ChunkPosition pos = get_chunk_position(15, 15, 0);
-    WorldChunk* neg_chunk = get_world_chunk(*world, neg.chunk_x, neg.chunk_y, neg.chunk_z, &arena);
-    WorldChunk* pos_chunk = get_world_chunk(*world, pos.chunk_x, pos.chunk_y, pos.chunk_z, &arena);
+    WorldChunk* neg_chunk = get_world_chunk(*world, get_chunk_position(Vec3i{-1, -1, 0}), &arena);
+    WorldChunk* pos_chunk = get_world_chunk(*world, get_chunk_position(Vec3i{15, 15, 0}), &arena);
     CHECK(neg_chunk != nullptr && pos_chunk != nullptr && neg_chunk != pos_chunk);
-    CHECK_EQ(neg_chunk->chunk_x, -1);
-    CHECK_EQ(neg_chunk->chunk_y, -1);
-    CHECK(get_world_chunk(*world, -1, -1, 0) == neg_chunk);
+    CHECK_EQ(neg_chunk->pos.chunk.x, -1);
+    CHECK_EQ(neg_chunk->pos.chunk.y, -1);
+    CHECK(get_world_chunk(*world, {{-1, -1, 0}}) == neg_chunk);
 }
 
 TEST(random_walk_stays_canonical_and_tracks_distance) {
@@ -178,24 +169,24 @@ TEST(world_chunk_lookup_does_not_allocate) {
     defer(std::free(world));
     Arena arena = make_test_arena();
 
-    CHECK(get_world_chunk(*world, 1, 2, 3) == nullptr);
+    CHECK(get_world_chunk(*world, {{1, 2, 3}}) == nullptr);
     CHECK_EQ(arena.used, 0);
 
     // A head slot is claimed in place, so creating it allocates nothing.
-    WorldChunk* created = get_world_chunk(*world, 1, 2, 3, &arena);
+    WorldChunk* created = get_world_chunk(*world, {{1, 2, 3}}, &arena);
     CHECK(created != nullptr);
     CHECK_EQ(arena.used, 0);
     CHECK(created->in_use);
-    CHECK_EQ(created->chunk_x, 1);
-    CHECK_EQ(created->chunk_y, 2);
-    CHECK_EQ(created->chunk_z, 3);
+    CHECK_EQ(created->pos.chunk.x, 1);
+    CHECK_EQ(created->pos.chunk.y, 2);
+    CHECK_EQ(created->pos.chunk.z, 3);
     // It starts with an empty entity block.
     CHECK_EQ(created->first_block.entity_count, 0);
     CHECK(created->first_block.next == nullptr);
 
     // Found again with or without an arena.
-    CHECK(get_world_chunk(*world, 1, 2, 3) == created);
-    CHECK(get_world_chunk(*world, 1, 2, 3, &arena) == created);
+    CHECK(get_world_chunk(*world, {{1, 2, 3}}) == created);
+    CHECK(get_world_chunk(*world, {{1, 2, 3}}, &arena) == created);
     CHECK_EQ(arena.used, 0);
 }
 
@@ -206,10 +197,10 @@ TEST(world_chunk_at_origin_is_found) {
 
     // A zeroed slot already has coordinate (0, 0, 0); in_use is what tells
     // an unused slot from the origin chunk.
-    CHECK(get_world_chunk(*world, 0, 0, 0) == nullptr);
-    WorldChunk* origin = get_world_chunk(*world, 0, 0, 0, &arena);
+    CHECK(get_world_chunk(*world, {{0, 0, 0}}) == nullptr);
+    WorldChunk* origin = get_world_chunk(*world, {{0, 0, 0}}, &arena);
     CHECK(origin == &world->chunk_hash[0]);
-    CHECK(get_world_chunk(*world, 0, 0, 0) == origin);
+    CHECK(get_world_chunk(*world, {{0, 0, 0}}) == origin);
 }
 
 TEST(world_chunk_hash_collisions_chain) {
@@ -218,30 +209,30 @@ TEST(world_chunk_hash_collisions_chain) {
     Arena arena = make_test_arena();
 
     // hash = x * 19 + y * 7 + z * 3: all three of these hash to 133.
-    WorldChunk* a = get_world_chunk(*world, 7, 0, 0, &arena);
-    WorldChunk* b = get_world_chunk(*world, 0, 19, 0, &arena);
+    WorldChunk* a = get_world_chunk(*world, {{7, 0, 0}}, &arena);
+    WorldChunk* b = get_world_chunk(*world, {{0, 19, 0}}, &arena);
     CHECK(a != nullptr && b != nullptr && a != b);
     CHECK(&world->chunk_hash[133] == a);
     CHECK(world->chunk_hash[133].next_in_hash == b);
 
-    CHECK(get_world_chunk(*world, 7, 0, 0) == a);
-    CHECK(get_world_chunk(*world, 0, 19, 0) == b);
+    CHECK(get_world_chunk(*world, {{7, 0, 0}}) == a);
+    CHECK(get_world_chunk(*world, {{0, 19, 0}}) == b);
 
     // Same slot, not in the chain.
     const u64 used = arena.used;
-    CHECK(get_world_chunk(*world, 0, 1, 42) == nullptr);
+    CHECK(get_world_chunk(*world, {{0, 1, 42}}) == nullptr);
     CHECK_EQ(arena.used, used);
 
     // Collide only after masking, and differ in just one coordinate, so
     // matching has to compare each of x, y and z.
-    WorldChunk* origin = get_world_chunk(*world, 0, 0, 0, &arena);
-    WorldChunk* far_x = get_world_chunk(*world, 4096, 0, 0, &arena);
-    WorldChunk* far_y = get_world_chunk(*world, 0, 4096, 0, &arena);
-    WorldChunk* far_z = get_world_chunk(*world, 0, 0, 4096, &arena);
+    WorldChunk* origin = get_world_chunk(*world, {{0, 0, 0}}, &arena);
+    WorldChunk* far_x = get_world_chunk(*world, {{4096, 0, 0}}, &arena);
+    WorldChunk* far_y = get_world_chunk(*world, {{0, 4096, 0}}, &arena);
+    WorldChunk* far_z = get_world_chunk(*world, {{0, 0, 4096}}, &arena);
     CHECK(origin != far_x && origin != far_y && origin != far_z);
     CHECK(far_x != far_y && far_y != far_z && far_x != far_z);
-    CHECK(get_world_chunk(*world, 0, 0, 0) == origin);
-    CHECK(get_world_chunk(*world, 4096, 0, 0) == far_x);
-    CHECK(get_world_chunk(*world, 0, 4096, 0) == far_y);
-    CHECK(get_world_chunk(*world, 0, 0, 4096) == far_z);
+    CHECK(get_world_chunk(*world, {{0, 0, 0}}) == origin);
+    CHECK(get_world_chunk(*world, {{4096, 0, 0}}) == far_x);
+    CHECK(get_world_chunk(*world, {{0, 4096, 0}}) == far_y);
+    CHECK(get_world_chunk(*world, {{0, 0, 4096}}) == far_z);
 }

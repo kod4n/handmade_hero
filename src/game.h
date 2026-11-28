@@ -83,7 +83,7 @@ inline constexpr u32 k_max_high_entities = 512;
 
 // Always the first allocation in Storage::main.
 struct GameState {
-    Arena permanent_arena;     // remainder of Storage::main after GameState
+    Arena world_arena;         // rest of Storage::main after GameState and bitmaps: world chunks, entity blocks
     WorldPosition camera_pos;  // world point drawn at the center of the screen
     CameraMode camera_mode;    // what camera_pos eases toward; ActionDown toggles it
     Vec2 camera_vel;           // meters per second, of the easing spring

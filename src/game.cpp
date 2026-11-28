@@ -45,15 +45,14 @@ static WorldPosition player_spawn_pos(const World& world) {
     };
 }
 
-// Sets up the low entity add_entity handed out as a player. 0 (add_entity
-// was full) is ignored. It becomes high on the next set_camera.
-static void init_player(GameState& state, u32 low_index) {
+// Adds a player at the spawn point and returns its low index, or 0 if out of
+// low slots. It becomes high on the next set_camera.
+static u32 add_player(GameState& state) {
+    const u32 low_index = add_entity(state, EntityType::Hero, player_spawn_pos(state.world));
     Entity entity = get_entity(state, low_index);
     if (!entity.low) {
-        return;
+        return 0;
     }
-    entity.low->type = EntityType::Hero;
-    entity.low->pos = player_spawn_pos(state.world);
     entity.low->facing = Facing::Front;
     // Sized from the sprite: the body is 1.12 x 1.4 m, and the footprint is
     // its shadow, so walls stop the hero where the shadow meets them.
@@ -66,6 +65,7 @@ static void init_player(GameState& state, u32 low_index) {
     if (state.camera_entity_index == 0) {
         state.camera_entity_index = low_index;
     }
+    return low_index;
 }
 
 // Half the size, in meters, of the area around the camera whose entities are
@@ -89,8 +89,9 @@ static bool in_camera_area(const World& world, Vec2 rel) {
 // The only place camera_pos changes. High positions are relative to the
 // camera, so they're shifted by its move; then entities that left the camera
 // area or aren't on its level are demoted, and ones that entered it are
-// promoted. Checking the level per entity covers both the camera changing
-// level and an entity taking stairs on its own; the followed player, who
+// promoted, found through the world chunks around the camera. Checking the
+// level per entity covers both the camera changing level and an entity
+// taking stairs on its own; the followed player, who
 // changes level along with the camera, stays high and keeps its velocity.
 // world_pos_diff ignores z, so the shift is right across a level change too.
 static void set_camera(GameState& state, const WorldPosition& new_pos) {
@@ -108,14 +109,32 @@ static void set_camera(GameState& state, const WorldPosition& new_pos) {
 
     state.camera_pos = new_pos;
 
-    for (u32 low_index = 1; low_index < state.low_entity_count; low_index++) {
-        LowEntity& low_entity = state.low_entities[low_index];
-        if (low_entity.high_index != 0 || low_entity.pos.abs_tile.z != new_pos.abs_tile.z) {
-            continue;
-        }
-
-        if (in_camera_area(state.world, world_pos_diff(state.world, low_entity.pos, new_pos))) {
-            make_entity_high(state, low_index);
+    // Promote from the chunks the camera area overlaps, on the camera's
+    // level, rather than from every low entity: the cost follows what's near
+    // the camera, not the size of the world. The corners' chunks bound it;
+    // in_camera_area then trims the entities of the edge chunks that are
+    // outside it.
+    World& world = state.world;
+    const Vec2 half_size = camera_area_half_size(world);
+    const ChunkPosition min_chunk = get_chunk_position(world_pos_offset(world, new_pos, -half_size));
+    const ChunkPosition max_chunk = get_chunk_position(world_pos_offset(world, new_pos, half_size));
+    for (i32 chunk_y = min_chunk.chunk.y; chunk_y <= max_chunk.chunk.y; chunk_y++) {
+        for (i32 chunk_x = min_chunk.chunk.x; chunk_x <= max_chunk.chunk.x; chunk_x++) {
+            const ChunkPosition pos = {.chunk = {.x = chunk_x, .y = chunk_y, .z = new_pos.abs_tile.z}};
+            const WorldChunk* chunk = get_world_chunk(world, pos);
+            if (!chunk) {
+                continue;  // nothing was ever put there
+            }
+            for (const WorldEntityBlock* block = &chunk->first_block; block; block = block->next) {
+                for (u32 i = 0; i < block->entity_count; i++) {
+                    const u32 low_index = block->low_entity_index[i];
+                    const LowEntity& low_entity = state.low_entities[low_index];
+                    if (low_entity.high_index == 0
+                        && in_camera_area(world, world_pos_diff(world, low_entity.pos, new_pos))) {
+                        make_entity_high(state, low_index);
+                    }
+                }
+            }
         }
     }
 }
@@ -199,15 +218,13 @@ static void move_player(GameState& state, u32 low_index, f32 dt, Vec2 input_dir,
     }
     entity.high->vel = new_vel;
 
-    const WorldPosition& new_pos = move.new_pos;
-    entity.low->pos = new_pos;
-    entity.high->pos = world_pos_diff(state.world, new_pos, state.camera_pos);
-
     // Stairs (entities) trigger only when stepping onto them; see
     // stairs_level_change. No demote here: set_camera demotes it if the
     // camera doesn't follow it to the new level.
-    const i32 dz = stairs_level_change(state, old_pos, new_pos);
-    entity.low->pos.abs_tile.z += dz;
+    WorldPosition new_pos = move.new_pos;
+    new_pos.abs_tile.z += stairs_level_change(state, old_pos, new_pos);
+    entity.high->pos = world_pos_diff(state.world, new_pos, state.camera_pos);
+    set_entity_pos(state, low_index, new_pos);
 }
 
 extern "C" void game_sound(AudioBuffer& audio, AudioState& state) {
@@ -249,7 +266,7 @@ extern "C" void game_render(
             state->hero[i] = load_bmp(arena, storage.dev_read_file, storage.dev_free_file, hero_files[i]);
         }
 #endif
-        state->permanent_arena = arena;
+        state->world_arena = arena;
         state->debug_zoom = 1.0f;
 
         // Slot 0 stays unused so index 0 can mean "no entity".
@@ -264,9 +281,7 @@ extern "C" void game_render(
         // The keyboard player starts in the game; gamepads join with Start.
         // Every platform puts the keyboard in controllers[0].
         constexpr u32 keyboard_controller = 0;
-        const u32 keyboard_player = add_entity(*state);
-        init_player(*state, keyboard_player);
-        state->player_index_for_controller[keyboard_controller] = keyboard_player;
+        state->player_index_for_controller[keyboard_controller] = add_player(*state);
 
         // Before the first set_camera, so the walls around the start are
         // promoted with the player.
@@ -314,8 +329,7 @@ extern "C" void game_render(
         u32& player_index = state->player_index_for_controller[controller_index];
         if (!player_index) {
             if (pressed(Action::Start)) {
-                player_index = add_entity(*state);
-                init_player(*state, player_index);
+                player_index = add_player(*state);
             }
             continue;
         }
@@ -527,9 +541,9 @@ extern "C" void game_render(
     }
 
     // Debug: the world chunk grid, k_chunk_dim tiles apart, over the whole
-    // screen. The lines through the origin (chunk 0's left and bottom edges)
-    // are thicker. Edges go through corner_on_screen, so they land exactly on
-    // tile edges.
+    // screen, 1px lines. The lines through the origin (chunk 0's left and
+    // bottom edges) get their own color. Edges go through corner_on_screen, so
+    // they land exactly on tile edges.
     if (state->debug_show_chunks) {
         const f32 tile_px = m2p * world.tile_side_in_meters;
         // Tiles from the camera to the screen edge, plus one for the camera's
@@ -540,6 +554,8 @@ extern "C" void game_render(
         const f32 width = buffer.size_vec().x;
         const f32 height = buffer.size_vec().y;
         constexpr Color chunk_color = {.r = 0.3f, .g = 0.85f, .b = 1.0f};
+        constexpr Color origin_color = {.r = 1.0f, .g = 0.3f, .b = 0.8f};
+        constexpr f32 half = 0.5f;  // pixels
 
         // >> floors, so these are the chunks holding the leftmost and
         // rightmost visible tiles; their far edges close the grid.
@@ -547,15 +563,13 @@ extern "C" void game_render(
         const i32 last_cx = (camera.abs_tile.x + cols) >> k_chunk_shift;
         for (i32 cx = first_cx; cx <= last_cx + 1; cx++) {
             const f32 x = corner_on_screen(cx * chunk_dim - camera.abs_tile.x, 0).x;
-            const f32 half = cx == 0 ? 1.5f : 0.5f;  // pixels
-            render_rect(buffer, {x - half, 0.0f}, {x + half, height}, chunk_color);
+            render_rect(buffer, {x - half, 0.0f}, {x + half, height}, cx == 0 ? origin_color : chunk_color);
         }
         const i32 first_cy = (camera.abs_tile.y - rows) >> k_chunk_shift;
         const i32 last_cy = (camera.abs_tile.y + rows) >> k_chunk_shift;
         for (i32 cy = first_cy; cy <= last_cy + 1; cy++) {
             const f32 y = corner_on_screen(0, cy * chunk_dim - camera.abs_tile.y).y;
-            const f32 half = cy == 0 ? 1.5f : 0.5f;
-            render_rect(buffer, {0.0f, y - half}, {width, y + half}, chunk_color);
+            render_rect(buffer, {0.0f, y - half}, {width, y + half}, cy == 0 ? origin_color : chunk_color);
         }
     }
 
@@ -584,7 +598,7 @@ extern "C" void game_render(
 // short of screen_count.
 //
 // Everything it makes is an entity, one per tile: walls (add_wall) and
-// stairs (add_stairs). Nothing is stored in the world's chunks yet. Outside the
+// stairs (add_stairs), each filed in its world chunk. Outside the
 // screens there are no entities, so nothing there blocks; that's fine because
 // every screen is walled in, with doors only between consecutive screens on
 // the path, and the last screen has no exit.

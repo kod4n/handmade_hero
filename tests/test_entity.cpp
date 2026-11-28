@@ -10,8 +10,8 @@
 using namespace hh;
 
 // GameState is too big for the stack, so it lives on the heap. Zeroed, plus
-// what game_render's init sets up: the world's scale and the reserved slot 0
-// in both entity arrays.
+// what game_render's init sets up: the world's scale, the reserved slot 0
+// in both entity arrays, and an arena for the world's chunks and blocks.
 static GameState* make_state() {
     GameState* state = static_cast<GameState*>(std::calloc(1, sizeof(GameState)));
     state->world.tile_side_in_meters = k_tile_side_in_meters;
@@ -19,6 +19,7 @@ static GameState* make_state() {
     state->world.meters_to_pixels = k_tile_side_in_pixels / k_tile_side_in_meters;
     state->low_entity_count = 1;
     state->high_entity_count = 1;
+    state->world_arena = make_test_arena();
     return state;
 }
 
@@ -26,9 +27,8 @@ static GameState* make_state() {
 // made high whatever its level. The handle stays valid while more entities
 // are added: promoting appends, and only demoting moves high slots.
 static Entity add_test_entity(GameState& state, const WorldPosition& pos, Vec2 dim, bool collides = true) {
-    const u32 low_index = add_entity(state);
+    const u32 low_index = add_entity(state, EntityType::None, pos);
     LowEntity& low = state.low_entities[low_index];
-    low.pos = pos;
     low.collision_dim = dim;
     low.collides = collides;
     make_entity_high(state, low_index);
@@ -367,4 +367,100 @@ TEST(stairs_trigger_on_stepping_onto_them) {
     const Entity point = add_test_entity(*state, {}, k_point_dim);
     make_entity_high(*state, up.low_index);
     CHECK(!try_move(*state, point, at(10, mid), {side, 0.0f}).blocked);
+}
+
+// The chunk lists in step with the entities: add_entity files an entity in
+// its chunk, and set_entity_pos moves it across chunks and levels.
+static u32 count_in_chunk(const World& world, i32 chunk_x, i32 chunk_y, i32 chunk_z, u32 low_index) {
+    const WorldChunk* chunk = get_world_chunk(const_cast<World&>(world), {{chunk_x, chunk_y, chunk_z}});
+    u32 count = 0;
+    for (const WorldEntityBlock* block = chunk ? &chunk->first_block : nullptr; block; block = block->next) {
+        for (u32 i = 0; i < block->entity_count; i++) {
+            count += block->low_entity_index[i] == low_index ? 1u : 0u;
+        }
+    }
+    return count;
+}
+
+TEST(entities_track_their_chunk) {
+    GameState* state = make_state();
+    defer(std::free(state));
+    World& world = state->world;
+
+    const WorldPosition start = {.abs_tile = {.x = 15, .y = 3, .z = 0}, .tile_rel = tile_center(world)};
+    const u32 hero = add_entity(*state, EntityType::Hero, start);
+    CHECK_EQ(count_in_chunk(world, 0, 0, 0, hero), 1);
+
+    // Within the chunk: nothing moves.
+    const WorldPosition same_chunk = world_pos_offset(world, start, {-1.0f, 0.0f});
+    set_entity_pos(*state, hero, same_chunk);
+    CHECK_EQ(count_in_chunk(world, 0, 0, 0, hero), 1);
+
+    // Into the next chunk over.
+    const WorldPosition next_chunk = world_pos_offset(world, start, {world.tile_side_in_meters, 0.0f});
+    CHECK_EQ(next_chunk.abs_tile.x, 16);
+    set_entity_pos(*state, hero, next_chunk);
+    CHECK_EQ(count_in_chunk(world, 0, 0, 0, hero), 0);
+    CHECK_EQ(count_in_chunk(world, 1, 0, 0, hero), 1);
+    CHECK(state->low_entities[hero].pos.abs_tile.x == 16);
+
+    // Up a level, same x and y: a different chunk.
+    WorldPosition upstairs = next_chunk;
+    upstairs.abs_tile.z = 1;
+    set_entity_pos(*state, hero, upstairs);
+    CHECK_EQ(count_in_chunk(world, 1, 0, 0, hero), 0);
+    CHECK_EQ(count_in_chunk(world, 1, 0, 1, hero), 1);
+}
+
+// More entities than a block holds, removed in an order that empties the
+// first block while later ones are full, so blocks get freed and reused.
+TEST(chunk_entity_blocks_grow_shrink_and_reuse) {
+    GameState* state = make_state();
+    defer(std::free(state));
+    World& world = state->world;
+
+    constexpr u32 count = 3 * k_entities_per_block + 5;
+    const WorldPosition here = {.abs_tile = {.x = 2, .y = 2, .z = 0}};
+    const WorldPosition there = {.abs_tile = {.x = 40, .y = 2, .z = 0}};  // chunk (2, 0)
+    u32 indices[count];
+    for (u32 i = 0; i < count; i++) {
+        indices[i] = add_entity(*state, EntityType::Wall, here);
+    }
+
+    auto all_once = [&](i32 chunk_x, u32 first, u32 last) {
+        bool ok = true;
+        for (u32 i = first; i < last; i++) {
+            ok = ok && count_in_chunk(world, chunk_x, 0, 0, indices[i]) == 1;
+        }
+        return ok;
+    };
+    auto total = [&](i32 chunk_x) {
+        u32 n = 0;
+        const WorldChunk* chunk = get_world_chunk(world, {{chunk_x, 0, 0}});
+        for (const WorldEntityBlock* block = chunk ? &chunk->first_block : nullptr; block; block = block->next) {
+            n += block->entity_count;
+        }
+        return n;
+    };
+    CHECK(all_once(0, 0, count));
+    CHECK_EQ(total(0), count);
+    const u64 used_after_fill = state->world_arena.used;
+
+    // Move them away from the front, the oldest (deepest blocks) first.
+    for (u32 i = 0; i < count; i++) {
+        set_entity_pos(*state, indices[i], there);
+    }
+    CHECK_EQ(total(0), 0);
+    CHECK(all_once(2, 0, count));
+    CHECK_EQ(total(2), count);
+    // The blocks chunk 0 gave up were reused for chunk 2: nothing new allocated.
+    CHECK_EQ(state->world_arena.used, used_after_fill);
+
+    // And back, newest first.
+    for (u32 i = count; i-- > 0;) {
+        set_entity_pos(*state, indices[i], here);
+    }
+    CHECK_EQ(total(2), 0);
+    CHECK(all_once(0, 0, count));
+    CHECK_EQ(state->world_arena.used, used_after_fill);
 }

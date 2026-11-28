@@ -7,41 +7,18 @@
 
 namespace hh {
 
-// Where an absolute tile coordinate lands: which chunk, and which tile in it.
-// Negative coordinates floor into the chunk below: >> on a signed value is
-// an arithmetic shift (defined since C++20), and masking the two's
-// complement bits gives the tile counted up from that chunk's corner.
-struct ChunkPosition {
-    i32 chunk_x;
-    i32 chunk_y;
-    i32 chunk_z;
-    u32 tile_x;
-    u32 tile_y;
-};
-
-ChunkPosition get_chunk_position(i32 abs_tile_x, i32 abs_tile_y, i32 abs_tile_z) {
-    ChunkPosition res = {
-        .chunk_x = abs_tile_x >> k_chunk_shift,
-        .chunk_y = abs_tile_y >> k_chunk_shift,
-        .chunk_z = abs_tile_z,
-        .tile_x = static_cast<u32>(abs_tile_x) & k_chunk_mask,
-        .tile_y = static_cast<u32>(abs_tile_y) & k_chunk_mask,
-    };
-    return res;
-}
-
-// Finds the chunk at (chunk_x, chunk_y, chunk_z). If it doesn't exist yet,
-// creates it, with an empty entity block, from `arena` when one is given, and
-// returns null otherwise.
-WorldChunk* get_world_chunk(World& world, i32 chunk_x, i32 chunk_y, i32 chunk_z, Arena* arena = nullptr) {
+// Finds the chunk at pos. If it doesn't exist yet, creates it, with an empty
+// entity block, from `arena` when one is given, and returns null otherwise.
+WorldChunk* get_world_chunk(World& world, ChunkPosition pos, Arena* arena = nullptr) {
     // Hashed as u32 so the multiplies wrap instead of overflowing.
-    u32 hash = static_cast<u32>(chunk_x) * 19 + static_cast<u32>(chunk_y) * 7 + static_cast<u32>(chunk_z) * 3;
+    const Vec3i c = pos.chunk;
+    u32 hash = static_cast<u32>(c.x) * 19 + static_cast<u32>(c.y) * 7 + static_cast<u32>(c.z) * 3;
     WorldChunk* chunk = &world.chunk_hash[hash & (k_chunk_hash_size - 1)];
 
     // Walk the chain. An unused head slot can be claimed directly; otherwise
     // a new chunk gets appended after the last one.
     while (chunk->in_use) {
-        if (chunk->chunk_x == chunk_x && chunk->chunk_y == chunk_y && chunk->chunk_z == chunk_z) {
+        if (chunk->pos == pos) {
             return chunk;
         }
         if (!chunk->next_in_hash) {
@@ -61,13 +38,87 @@ WorldChunk* get_world_chunk(World& world, i32 chunk_x, i32 chunk_y, i32 chunk_z,
 
     *chunk = {
         .in_use = true,
-        .chunk_x = chunk_x,
-        .chunk_y = chunk_y,
-        .chunk_z = chunk_z,
+        .pos = pos,
         .first_block = {},
         .next_in_hash = nullptr,
     };
     return chunk;
+}
+
+// Whether a and b are in the same chunk, which includes being on the same level.
+bool are_in_same_chunk(const WorldPosition& a, const WorldPosition& b) {
+    return get_chunk_position(a) == get_chunk_position(b);
+}
+
+// Takes low entity `low_index` out of the list of the chunk holding pos.
+// The hole is filled from the first block, so the list stays packed.
+static void remove_entity_from_chunk(World& world, u32 low_index, const WorldPosition& pos) {
+    WorldChunk* chunk = get_world_chunk(world, get_chunk_position(pos));
+    assert(chunk);
+    if (!chunk) {
+        return;
+    }
+    WorldEntityBlock& first = chunk->first_block;
+    for (WorldEntityBlock* block = &first; block; block = block->next) {
+        for (u32 i = 0; i < block->entity_count; i++) {
+            if (block->low_entity_index[i] != low_index) {
+                continue;
+            }
+            // first is only empty when it's the only block, and this block
+            // holds the entity, so first has at least one.
+            assert(first.entity_count > 0);
+            block->low_entity_index[i] = first.low_entity_index[--first.entity_count];
+            if (first.entity_count == 0 && first.next) {
+                // Refill first from the full block after it, and free that one.
+                WorldEntityBlock* next = first.next;
+                first = *next;
+                next->next = world.first_free;
+                world.first_free = next;
+            }
+            return;
+        }
+    }
+    assert(false && "entity missing from its chunk");
+}
+
+// Adds low entity `low_index` to the list of the chunk holding pos, creating
+// the chunk, and a block if the first one is full, from `arena`.
+static void add_entity_to_chunk(Arena& arena, World& world, u32 low_index, const WorldPosition& pos) {
+    WorldChunk* chunk = get_world_chunk(world, get_chunk_position(pos), &arena);
+    WorldEntityBlock& first = chunk->first_block;
+    if (first.entity_count == k_entities_per_block) {
+        // Full: move its contents to a fresh block chained after it, and
+        // start over in the (now empty) first block.
+        WorldEntityBlock* spill = world.first_free;
+        if (spill) {
+            world.first_free = spill->next;
+        } else {
+            spill = arena.push<WorldEntityBlock>();
+        }
+        *spill = first;
+        first.entity_count = 0;
+        first.next = spill;
+    }
+    first.low_entity_index[first.entity_count++] = low_index;
+}
+
+// Keeps the chunk lists in step with low entity `low_index` moving from
+// old_pos to new_pos. old_pos is null for an entity that isn't in any chunk
+// yet (just added). Moving within a chunk changes nothing.
+void change_entity_location(
+    Arena& arena,
+    World& world,
+    u32 low_index,
+    const WorldPosition* old_pos,
+    const WorldPosition& new_pos
+) {
+    if (old_pos && are_in_same_chunk(*old_pos, new_pos)) {
+        return;
+    }
+    if (old_pos) {
+        remove_entity_from_chunk(world, low_index, *old_pos);
+    }
+    add_entity_to_chunk(arena, world, low_index, new_pos);
 }
 
 // Carries an out-of-range offset within a tile into the absolute tile
