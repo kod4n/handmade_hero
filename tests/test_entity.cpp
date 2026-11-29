@@ -154,7 +154,7 @@ TEST(try_move_stops_at_first_wall) {
     const WorldPosition by_corner = at_tile(*world, 12, 12, {side - 0.05f, side - 0.04f});
     MoveResult corner = try_move(*state, point, by_corner, {0.1f, 0.1f});
     CHECK(corner.blocked);
-    CHECK_NEAR(corner.t, 0.4f, 1e-3f);
+    CHECK_NEAR(corner.t, 0.4f, 2e-3f);  // less the skin, 1e-3 of this 0.1 move
     CHECK_EQ(corner.wall_normal, (Vec2{0.0f, -1.0f}));
 }
 
@@ -175,6 +175,41 @@ TEST(try_move_does_not_tunnel_through_walls) {
     CHECK_NEAR(move.t, 0.25f, 1e-3f);
     CHECK_EQ(tile_of(*world, move.new_pos).x, 12);
     CHECK_EQ(move.wall_normal, (Vec2{-1.0f, 0.0f}));
+}
+
+// Holding a direction into a wall: after the first stop, each frame's move
+// is only the acceleration's 0.5 * a * dt^2, a couple of millimeters at
+// 120 Hz. Backing off by a fraction of such a move was smaller than the
+// rounding in the position, so a step could land just past the face and the
+// next one walk through.
+TEST(try_move_does_not_creep_through_walls) {
+    GameState* state = make_state();
+    defer(std::free(state));
+    World* world = &state->world;
+    fill_walled_room(*state);
+    const Entity point = add_test_entity(*state, k_far_away, k_point_dim);
+    const f32 side = world->tile_side_in_meters;
+    const f32 mid = 0.5f * side;
+
+    bool stayed = true;
+    for (const Vec2 step : {Vec2{0.002f, 0.0f}, Vec2{-0.002f, 0.0f}, Vec2{0.0f, 0.002f}, Vec2{0.0f, -0.002f}}) {
+        WorldPosition pos = at_tile(*world, 11, 11, Vec2::all(mid));
+        for (u32 i = 0; i < 2000; i++) {
+            // Varied sizes, so the stops land on many different roundings.
+            const f32 scale = 0.25f + 0.05f * static_cast<f32>(i % 31);
+            pos = try_move(*state, point, pos, scale * step).new_pos;
+            const Vec3i tile = tile_of(*world, pos);
+            stayed = stayed && tile.x >= 10 && tile.x <= 12 && tile.y >= 10 && tile.y <= 12;
+        }
+    }
+    CHECK(stayed);
+
+    // A start that rounding left a hair past the face still counts as
+    // touching it, so moving further in is blocked.
+    const WorldPosition hair_past = at_tile(*world, 13, 11, {0.00005f, mid});
+    MoveResult into = try_move(*state, point, hair_past, {0.01f, 0.0f});
+    CHECK(into.blocked);
+    CHECK_EQ(into.t, 0.0f);
 }
 
 TEST(try_move_only_blocks_moving_into_a_face) {

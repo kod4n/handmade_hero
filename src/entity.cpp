@@ -168,15 +168,22 @@ static bool test_wall(
     f32 normal_x,
     f32& t_min
 ) {
-    // Backs off a little so the entity stops just in front of the wall
-    // rather than on it, where rounding could put it on either side.
-    constexpr f32 t_epsilon = 0.0001f;
+    // The entity stops this far in front of the face, and a start up to this
+    // far behind it still counts as touching it. A distance, not a fraction
+    // of t: pressing into a wall makes each frame's move tiny (more so at
+    // high frame rates), and a fraction of a tiny move is smaller than the
+    // rounding in the world position, which could then land the entity just
+    // past the face, where the t >= 0 test no longer sees it and it walks
+    // through. It must stay well above that rounding (~1e-6 m at chunk
+    // offsets) and well below a pixel (~0.02 m).
+    constexpr f32 skin = 0.0001f;  // meters
     bool hit = false;
     if (delta_x * normal_x < 0.0f) {
         const f32 t_result = (wall_x - rel_x) / delta_x;
+        const f32 t_skin = skin / fabsf(delta_x);
         const f32 y = rel_y + t_result * delta_y;
-        if (t_result >= 0.0f && t_min > t_result && y >= min_y && y <= max_y) {
-            t_min = std::max(0.0f, t_result - t_epsilon);
+        if (t_result >= -t_skin && t_min > t_result && y >= min_y && y <= max_y) {
+            t_min = std::max(0.0f, t_result - t_skin);
             hit = true;
         }
     }

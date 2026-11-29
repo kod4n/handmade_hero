@@ -16,7 +16,7 @@
 using namespace hh;
 
 // render constants
-static constexpr u32 k_monitor_refresh_hz = 60;
+static constexpr u32 k_monitor_refresh_hz = 120;
 static constexpr u32 k_game_refresh_hz = k_monitor_refresh_hz;
 
 // audio constants
