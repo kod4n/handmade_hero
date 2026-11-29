@@ -15,18 +15,20 @@ namespace hh {
 static void generate_world(GameState& state);
 
 // Center of the room (one screen of tiles) that pos is in.
-static WorldPosition room_center(World& world, const WorldPosition& pos) {
-    const i32 room_x = floor_div(pos.abs_tile.x, k_screen_tile_cols);
-    const i32 room_y = floor_div(pos.abs_tile.y, k_screen_tile_rows);
-    const WorldPosition room_corner = {
-        .abs_tile = {.x = room_x * k_screen_tile_cols, .y = room_y * k_screen_tile_rows, .z = pos.abs_tile.z},
-        .tile_rel = {},
+// Rooms are laid out in tiles (see generate_world), so this goes through the
+// tile pos is in.
+static WorldPosition room_center(const World& world, const WorldPosition& pos) {
+    const Vec3i tile = tile_from_world_pos(world, pos);
+    const Vec3i room_corner = {
+        .x = floor_div(tile.x, k_screen_tile_cols) * k_screen_tile_cols,
+        .y = floor_div(tile.y, k_screen_tile_rows) * k_screen_tile_rows,
+        .z = tile.z,
     };
     const Vec2 half_room_in_tiles = {
         .x = 0.5f * k_screen_tile_cols,
         .y = 0.5f * k_screen_tile_rows,
     };
-    return world_pos_offset(world, room_corner, world.tile_side_in_meters * half_room_in_tiles);
+    return world_pos_from_tile(world, room_corner, world.tile_side_in_meters * half_room_in_tiles);
 }
 
 // Hero sprite layout, in bitmap pixels (see make_hero in tools/make_bitmaps.py):
@@ -39,10 +41,7 @@ inline constexpr f32 k_meters_per_pixel = k_tile_side_in_meters / k_tile_side_in
 
 // Where new players appear: the middle of tile (1, 3) in the first room.
 static WorldPosition player_spawn_pos(const World& world) {
-    return {
-        .abs_tile = {.x = 8, .y = 4, .z = 0},
-        .tile_rel = tile_center(world),
-    };
+    return world_pos_from_tile(world, {.x = 8, .y = 4, .z = 0});
 }
 
 // Adds a player at the spawn point and returns its low index, or 0 if out of
@@ -102,7 +101,7 @@ static void set_camera(GameState& state, const WorldPosition& new_pos) {
         HighEntity& high_entity = state.high_entities[high_index];
         const LowEntity& low_entity = state.low_entities[high_entity.low_index];
         high_entity.pos -= camera_delta;
-        if (low_entity.pos.abs_tile.z != new_pos.abs_tile.z || !in_camera_area(state.world, high_entity.pos)) {
+        if (low_entity.pos.chunk.z != new_pos.chunk.z || !in_camera_area(state.world, high_entity.pos)) {
             make_entity_low(state, high_entity.low_index);
         }
     }
@@ -120,7 +119,7 @@ static void set_camera(GameState& state, const WorldPosition& new_pos) {
     const ChunkPosition max_chunk = get_chunk_position(world_pos_offset(world, new_pos, half_size));
     for (i32 chunk_y = min_chunk.chunk.y; chunk_y <= max_chunk.chunk.y; chunk_y++) {
         for (i32 chunk_x = min_chunk.chunk.x; chunk_x <= max_chunk.chunk.x; chunk_x++) {
-            const ChunkPosition pos = {.chunk = {.x = chunk_x, .y = chunk_y, .z = new_pos.abs_tile.z}};
+            const ChunkPosition pos = {.chunk = {.x = chunk_x, .y = chunk_y, .z = new_pos.chunk.z}};
             const WorldChunk* chunk = get_world_chunk(world, pos);
             if (!chunk) {
                 continue;  // nothing was ever put there
@@ -222,7 +221,7 @@ static void move_player(GameState& state, u32 low_index, f32 dt, Vec2 input_dir,
     // stairs_level_change. No demote here: set_camera demotes it if the
     // camera doesn't follow it to the new level.
     WorldPosition new_pos = move.new_pos;
-    new_pos.abs_tile.z += stairs_level_change(state, old_pos, new_pos);
+    new_pos.chunk.z += stairs_level_change(state, old_pos, new_pos);
     entity.high->pos = world_pos_diff(state.world, new_pos, state.camera_pos);
     set_entity_pos(state, low_index, new_pos);
 }
@@ -274,9 +273,7 @@ extern "C" void game_render(
         state->high_entity_count = 1;
 
         World& world = state->world;
-        world.tile_side_in_meters = k_tile_side_in_meters;
-        world.tile_side_in_pixels = k_tile_side_in_pixels;
-        world.meters_to_pixels = world.tile_side_in_pixels / world.tile_side_in_meters;
+        init_world(world, k_tile_side_in_meters, k_tile_side_in_pixels);
 
         // The keyboard player starts in the game; gamepads join with Start.
         // Every platform puts the keyboard in controllers[0].
@@ -383,7 +380,7 @@ extern "C" void game_render(
         const Vec2 step = new_x - x;
 
         WorldPosition new_camera = world_pos_offset(world, state->camera_pos, step);
-        new_camera.abs_tile.z = low.pos.abs_tile.z;
+        new_camera.chunk.z = low.pos.chunk.z;
         set_camera(*state, new_camera);
     }
 
@@ -404,28 +401,28 @@ extern "C" void game_render(
     // The camera point lands here on screen.
     const Vec2 screen_center = 0.5f * buffer.size_vec();
 
-    // Screen position of the bottom-left corner of the tile (col, row) tiles
-    // from the camera's. World y points up but the pixel buffer is top-down.
-    // Every tile-aligned edge goes through this, so neighbors share
-    // bit-identical edges: computing one from its own tile's center instead
-    // differs by float error (1.4 m isn't exact), and when that straddles a
-    // rounding boundary it leaves a 1px seam.
-    auto corner_on_screen = [&](i32 col, i32 row) {
-        const Vec2 corner_from_camera =
-            world.tile_side_in_meters * Vec2{static_cast<f32>(col), static_cast<f32>(row)} - camera.tile_rel;
-        return screen_center + hadamard(world_to_screen, corner_from_camera);
+    // Screen position of world point p.
+    auto on_screen = [&](const WorldPosition& p) {
+        return screen_center + hadamard(world_to_screen, world_pos_diff(world, p, camera));
     };
-    // Screen rect of tile (abs_tile_x, abs_tile_y), for entities that fill a
-    // tile exactly (walls, stairs).
+    // Screen position of the bottom-left corner of absolute tile (x, y) on the
+    // camera's level. Every tile-aligned edge goes through this, so neighbors
+    // share bit-identical edges: computing one from its own tile's center
+    // instead differs by float error (1.4 m isn't exact), and when that
+    // straddles a rounding boundary it leaves a 1px seam.
+    auto tile_corner_on_screen = [&](i32 x, i32 y) {
+        return on_screen(world_pos_from_tile(world, {.x = x, .y = y, .z = camera.chunk.z}, {}));
+    };
+    // Screen rect of the tile holding p, for entities that fill a tile
+    // exactly (walls, stairs).
     struct TileRect {
         Vec2 min;
         Vec2 max;
     };
-    auto tile_rect_on_screen = [&](i32 abs_tile_x, i32 abs_tile_y) {
-        const i32 col = abs_tile_x - camera.abs_tile.x;
-        const i32 row = abs_tile_y - camera.abs_tile.y;
-        const Vec2 bottom_left = corner_on_screen(col, row);
-        const Vec2 top_right = corner_on_screen(col + 1, row + 1);
+    auto tile_rect_on_screen = [&](const WorldPosition& p) {
+        const Vec3i tile = tile_from_world_pos(world, p);
+        const Vec2 bottom_left = tile_corner_on_screen(tile.x, tile.y);
+        const Vec2 top_right = tile_corner_on_screen(tile.x + 1, tile.y + 1);
         return TileRect{.min = {bottom_left.x, top_right.y}, .max = {top_right.x, bottom_left.y}};
     };
 
@@ -476,10 +473,10 @@ extern "C" void game_render(
             const LowEntity& entity = state->low_entities[low_index];
             const bool tile_entity = entity.type == EntityType::Wall || entity.type == EntityType::StairsUp
                                      || entity.type == EntityType::StairsDown;
-            if (!tile_entity || entity.high_index != 0 || entity.pos.abs_tile.z != camera.abs_tile.z) {
+            if (!tile_entity || entity.high_index != 0 || entity.pos.chunk.z != camera.chunk.z) {
                 continue;
             }
-            const TileRect rect = tile_rect_on_screen(entity.pos.abs_tile.x, entity.pos.abs_tile.y);
+            const TileRect rect = tile_rect_on_screen(entity.pos);
             const Color c = tile_entity_color(entity.type);
             constexpr f32 dim = 0.45f;
             render_rect(buffer, rect.min, rect.max, Color{.r = dim * c.r, .g = dim * c.g, .b = dim * c.b});
@@ -530,7 +527,7 @@ extern "C" void game_render(
             case EntityType::Wall:
             case EntityType::StairsUp:
             case EntityType::StairsDown: {
-                const TileRect rect = tile_rect_on_screen(entity.pos.abs_tile.x, entity.pos.abs_tile.y);
+                const TileRect rect = tile_rect_on_screen(entity.pos);
                 render_rect(buffer, rect.min, rect.max, tile_entity_color(entity.type));
                 break;
             }
@@ -540,35 +537,28 @@ extern "C" void game_render(
         }
     }
 
-    // Debug: the world chunk grid, k_chunk_dim tiles apart, over the whole
-    // screen, 1px lines. The lines through the origin (chunk 0's left and
-    // bottom edges) get their own color. Edges go through corner_on_screen, so
-    // they land exactly on tile edges.
+    // Debug: the world chunk grid over the whole screen, 1px lines. The lines
+    // through the origin (chunk 0's left and bottom edges) get their own
+    // color. A chunk's edges are its first tile's, through
+    // tile_corner_on_screen, so they land exactly on tile edges.
     if (state->debug_show_chunks) {
-        const f32 tile_px = m2p * world.tile_side_in_meters;
-        // Tiles from the camera to the screen edge, plus one for the camera's
-        // offset within its tile.
-        const i32 cols = static_cast<i32>(ceilf(screen_center.x / tile_px)) + 1;
-        const i32 rows = static_cast<i32>(ceilf(screen_center.y / tile_px)) + 1;
-        const i32 chunk_dim = static_cast<i32>(k_chunk_dim);
+        const f32 chunk_px = m2p * world.chunk_side_in_meters;
+        // Chunks from the camera's to the screen edge, plus one for the
+        // camera's offset within its chunk.
+        const i32 cols = static_cast<i32>(ceilf(screen_center.x / chunk_px)) + 1;
+        const i32 rows = static_cast<i32>(ceilf(screen_center.y / chunk_px)) + 1;
         const f32 width = buffer.size_vec().x;
         const f32 height = buffer.size_vec().y;
         constexpr Color chunk_color = {.r = 0.3f, .g = 0.85f, .b = 1.0f};
         constexpr Color origin_color = {.r = 1.0f, .g = 0.3f, .b = 0.8f};
         constexpr f32 half = 0.5f;  // pixels
 
-        // >> floors, so these are the chunks holding the leftmost and
-        // rightmost visible tiles; their far edges close the grid.
-        const i32 first_cx = (camera.abs_tile.x - cols) >> k_chunk_shift;
-        const i32 last_cx = (camera.abs_tile.x + cols) >> k_chunk_shift;
-        for (i32 cx = first_cx; cx <= last_cx + 1; cx++) {
-            const f32 x = corner_on_screen(cx * chunk_dim - camera.abs_tile.x, 0).x;
+        for (i32 cx = camera.chunk.x - cols; cx <= camera.chunk.x + cols; cx++) {
+            const f32 x = tile_corner_on_screen(cx * k_tiles_per_chunk, 0).x;
             render_rect(buffer, {x - half, 0.0f}, {x + half, height}, cx == 0 ? origin_color : chunk_color);
         }
-        const i32 first_cy = (camera.abs_tile.y - rows) >> k_chunk_shift;
-        const i32 last_cy = (camera.abs_tile.y + rows) >> k_chunk_shift;
-        for (i32 cy = first_cy; cy <= last_cy + 1; cy++) {
-            const f32 y = corner_on_screen(0, cy * chunk_dim - camera.abs_tile.y).y;
+        for (i32 cy = camera.chunk.y - rows; cy <= camera.chunk.y + rows; cy++) {
+            const f32 y = tile_corner_on_screen(0, cy * k_tiles_per_chunk).y;
             render_rect(buffer, {0.0f, y - half}, {width, y + half}, cy == 0 ? origin_color : chunk_color);
         }
     }

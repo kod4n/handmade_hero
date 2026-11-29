@@ -14,13 +14,28 @@ using namespace hh;
 // in both entity arrays, and an arena for the world's chunks and blocks.
 static GameState* make_state() {
     GameState* state = static_cast<GameState*>(std::calloc(1, sizeof(GameState)));
-    state->world.tile_side_in_meters = k_tile_side_in_meters;
-    state->world.tile_side_in_pixels = k_tile_side_in_pixels;
-    state->world.meters_to_pixels = k_tile_side_in_pixels / k_tile_side_in_meters;
+    init_world(state->world, k_tile_side_in_meters, k_tile_side_in_pixels);
     state->low_entity_count = 1;
     state->high_entity_count = 1;
     state->world_arena = make_test_arena();
     return state;
+}
+
+// The point tile_rel into tile (x, y) on level 0. The tests lay rooms out in
+// tiles, as generate_world does.
+static WorldPosition at_tile(const World& world, i32 x, i32 y, Vec2 tile_rel) {
+    return world_pos_from_tile(world, {.x = x, .y = y, .z = 0}, tile_rel);
+}
+
+// Where pos is from the bottom-left corner of tile (x, y) on its level: its
+// tile_rel, if it's in that tile.
+static Vec2 rel_to_tile(const World& world, const WorldPosition& pos, i32 x, i32 y) {
+    return world_pos_diff(world, pos, world_pos_from_tile(world, {.x = x, .y = y, .z = pos.chunk.z}, {}));
+}
+
+// Which tile pos is in.
+static Vec3i tile_of(const World& world, const WorldPosition& pos) {
+    return tile_from_world_pos(world, pos);
 }
 
 // A high entity at pos with footprint dim. Tests skip set_camera, so it's
@@ -84,6 +99,10 @@ static void fill_walled_room(GameState& state) {
     }
 }
 
+// Where tests park movers, which only try_move from elsewhere: far from the
+// rooms they build, so they're never in the way.
+static constexpr WorldPosition k_far_away = {.chunk = {-10, -10, 0}, .offset = {}};
+
 // Zero size: the walls don't grow, so it collides exactly as a point.
 static constexpr Vec2 k_point_dim = {};
 
@@ -92,47 +111,47 @@ TEST(try_move_stops_at_first_wall) {
     defer(std::free(state));
     World* world = &state->world;
     fill_walled_room(*state);
-    const Entity point = add_test_entity(*state, {}, k_point_dim);
+    const Entity point = add_test_entity(*state, k_far_away, k_point_dim);
     const f32 side = world->tile_side_in_meters;
     const f32 mid = 0.5f * side;
 
     // Open floor: not blocked, the whole move is taken.
-    const WorldPosition center = {.abs_tile = {.x = 11, .y = 11, .z = 0}, .tile_rel = Vec2::all(mid)};
+    const WorldPosition center = at_tile(*world, 11, 11, Vec2::all(mid));
     MoveResult clear = try_move(*state, point, center, {0.3f, -0.2f});
     CHECK(!clear.blocked);
     CHECK_EQ(clear.t, 1.0f);
-    CHECK_EQ(clear.new_pos.abs_tile.x, 11);
-    CHECK_NEAR(clear.new_pos.tile_rel.x, mid + 0.3f, 1e-5f);
-    CHECK_NEAR(clear.new_pos.tile_rel.y, mid - 0.2f, 1e-5f);
+    CHECK_EQ(tile_of(*world, clear.new_pos).x, 11);
+    CHECK_NEAR(rel_to_tile(*world, clear.new_pos, 11, 11), (Vec2{mid + 0.3f, mid - 0.2f}), 1e-5f);
 
     // Into the right wall, 0.05 away with a 0.1 move: stops halfway, just
     // short of the wall, with the normal pointing back out of it.
-    const WorldPosition by_right = {.abs_tile = {.x = 12, .y = 11, .z = 0}, .tile_rel = {side - 0.05f, mid}};
+    const WorldPosition by_right = at_tile(*world, 12, 11, {side - 0.05f, mid});
     MoveResult right = try_move(*state, point, by_right, {0.1f, 0.0f});
     CHECK(right.blocked);
     CHECK_NEAR(right.t, 0.5f, 1e-3f);
-    CHECK_EQ(right.new_pos.abs_tile.x, 12);
-    CHECK(right.new_pos.tile_rel.x < side);
-    CHECK_NEAR(right.new_pos.tile_rel.x, side, 1e-4f);
+    CHECK_EQ(tile_of(*world, right.new_pos).x, 12);
+    const f32 right_x = rel_to_tile(*world, right.new_pos, 12, 11).x;
+    CHECK(right_x < side);
+    CHECK_NEAR(right_x, side, 1e-4f);
     CHECK_EQ(right.wall_normal, (Vec2{-1.0f, 0.0f}));
 
     // Into the left wall: normal points right.
-    const WorldPosition by_left = {.abs_tile = {.x = 10, .y = 11, .z = 0}, .tile_rel = {0.05f, mid}};
+    const WorldPosition by_left = at_tile(*world, 10, 11, {0.05f, mid});
     MoveResult left = try_move(*state, point, by_left, {-0.1f, 0.0f});
     CHECK(left.blocked);
-    CHECK_EQ(left.new_pos.abs_tile.x, 10);
+    CHECK_EQ(tile_of(*world, left.new_pos).x, 10);
     CHECK_EQ(left.wall_normal, (Vec2{1.0f, 0.0f}));
 
     // Down into the bottom wall: normal points up (world y is up).
-    const WorldPosition by_bottom = {.abs_tile = {.x = 11, .y = 10, .z = 0}, .tile_rel = {mid, 0.05f}};
+    const WorldPosition by_bottom = at_tile(*world, 11, 10, {mid, 0.05f});
     MoveResult bottom = try_move(*state, point, by_bottom, {0.0f, -0.1f});
     CHECK(bottom.blocked);
-    CHECK_EQ(bottom.new_pos.abs_tile.y, 10);
+    CHECK_EQ(tile_of(*world, bottom.new_pos).y, 10);
     CHECK_EQ(bottom.wall_normal, (Vec2{0.0f, 1.0f}));
 
     // Diagonally toward the top-right corner, nearer the right wall than the
     // top one but moving so the top face is crossed first (t 0.4 vs 0.5).
-    const WorldPosition by_corner = {.abs_tile = {.x = 12, .y = 12, .z = 0}, .tile_rel = {side - 0.05f, side - 0.04f}};
+    const WorldPosition by_corner = at_tile(*world, 12, 12, {side - 0.05f, side - 0.04f});
     MoveResult corner = try_move(*state, point, by_corner, {0.1f, 0.1f});
     CHECK(corner.blocked);
     CHECK_NEAR(corner.t, 0.4f, 1e-3f);
@@ -144,17 +163,17 @@ TEST(try_move_does_not_tunnel_through_walls) {
     defer(std::free(state));
     World* world = &state->world;
     fill_walled_room(*state);
-    const Entity point = add_test_entity(*state, {}, k_point_dim);
+    const Entity point = add_test_entity(*state, k_far_away, k_point_dim);
     // Nothing on the far side of the right wall, so only the path in
     // between is blocked.
     const f32 side = world->tile_side_in_meters;
     const f32 mid = 0.5f * side;
 
-    const WorldPosition start = {.abs_tile = {.x = 12, .y = 11, .z = 0}, .tile_rel = Vec2::all(mid)};
+    const WorldPosition start = at_tile(*world, 12, 11, Vec2::all(mid));
     MoveResult move = try_move(*state, point, start, {2.0f * side, 0.0f});
     CHECK(move.blocked);
     CHECK_NEAR(move.t, 0.25f, 1e-3f);
-    CHECK_EQ(move.new_pos.abs_tile.x, 12);
+    CHECK_EQ(tile_of(*world, move.new_pos).x, 12);
     CHECK_EQ(move.wall_normal, (Vec2{-1.0f, 0.0f}));
 }
 
@@ -163,35 +182,35 @@ TEST(try_move_only_blocks_moving_into_a_face) {
     defer(std::free(state));
     World* world = &state->world;
     fill_walled_room(*state);
-    const Entity point = add_test_entity(*state, {}, k_point_dim);
+    const Entity point = add_test_entity(*state, k_far_away, k_point_dim);
     const f32 side = world->tile_side_in_meters;
     const f32 mid = 0.5f * side;
 
     // Resting exactly on the left wall's face: stepping away is free...
-    const WorldPosition on_face = {.abs_tile = {.x = 10, .y = 11, .z = 0}, .tile_rel = {0.0f, mid}};
+    const WorldPosition on_face = at_tile(*world, 10, 11, {0.0f, mid});
     MoveResult away = try_move(*state, point, on_face, {0.1f, 0.0f});
     CHECK(!away.blocked);
-    CHECK_NEAR(away.new_pos.tile_rel.x, 0.1f, 1e-5f);
+    CHECK_NEAR(rel_to_tile(*world, away.new_pos, 10, 11).x, 0.1f, 1e-5f);
 
     // ...and stepping into it goes nowhere.
     MoveResult into = try_move(*state, point, on_face, {-0.1f, 0.0f});
     CHECK(into.blocked);
     CHECK_EQ(into.t, 0.0f);
-    CHECK_EQ(into.new_pos.abs_tile.x, 10);
-    CHECK_EQ(into.new_pos.tile_rel.x, 0.0f);
+    CHECK_EQ(tile_of(*world, into.new_pos).x, 10);
+    CHECK_EQ(into.new_pos.offset, on_face.offset);
 
     // Moving along a wall, parallel to its face, isn't blocked.
-    const WorldPosition by_wall = {.abs_tile = {.x = 10, .y = 11, .z = 0}, .tile_rel = {0.01f, mid}};
+    const WorldPosition by_wall = at_tile(*world, 10, 11, {0.01f, mid});
     MoveResult along = try_move(*state, point, by_wall, {0.0f, side});
     CHECK(!along.blocked);
-    CHECK_EQ(along.new_pos.abs_tile.y, 12);
+    CHECK_EQ(tile_of(*world, along.new_pos).y, 12);
 
     // Stuck inside a wall: the faces only block from outside, so it can
     // walk back out onto the floor.
-    const WorldPosition in_wall = {.abs_tile = {.x = 13, .y = 11, .z = 0}, .tile_rel = Vec2::all(mid)};
+    const WorldPosition in_wall = at_tile(*world, 13, 11, Vec2::all(mid));
     MoveResult out = try_move(*state, point, in_wall, {-side, 0.0f});
     CHECK(!out.blocked);
-    CHECK_EQ(out.new_pos.abs_tile.x, 12);
+    CHECK_EQ(tile_of(*world, out.new_pos).x, 12);
 }
 
 TEST(try_move_keeps_entity_size_out_of_walls) {
@@ -201,34 +220,34 @@ TEST(try_move_keeps_entity_size_out_of_walls) {
     fill_walled_room(*state);
     const f32 side = world->tile_side_in_meters;
     const f32 mid = 0.5f * side;
-    const Entity mover = add_test_entity(*state, {}, Vec2::all(0.5f));
+    const Entity mover = add_test_entity(*state, k_far_away, Vec2::all(0.5f));
     const f32 half = 0.25f;
 
     // From the room's center toward the right wall (the left face of tile
     // 13): the center stops half the width short of the face, not on it.
     // That's 2 * side - mid - half = 1.85 of the 2.0 move.
-    const WorldPosition center = {.abs_tile = {.x = 11, .y = 11, .z = 0}, .tile_rel = Vec2::all(mid)};
+    const WorldPosition center = at_tile(*world, 11, 11, Vec2::all(mid));
     MoveResult right = try_move(*state, mover, center, {2.0f, 0.0f});
     CHECK(right.blocked);
     CHECK_NEAR(right.t, 0.925f, 1e-3f);
-    CHECK_EQ(right.new_pos.abs_tile.x, 12);
-    CHECK_NEAR(right.new_pos.tile_rel.x, side - half, 1e-3f);
+    CHECK_EQ(tile_of(*world, right.new_pos).x, 12);
+    CHECK_NEAR(rel_to_tile(*world, right.new_pos, 12, 11).x, side - half, 1e-3f);
     CHECK_EQ(right.wall_normal, (Vec2{-1.0f, 0.0f}));
 
     // The center stays inside tile 12 the whole move, but the box's right
     // edge reaches into wall tile 13, so the search has to look past the
     // tiles the center passes through.
-    const WorldPosition near_right = {.abs_tile = {.x = 12, .y = 11, .z = 0}, .tile_rel = {side - 0.3f, mid}};
+    const WorldPosition near_right = at_tile(*world, 12, 11, {side - 0.3f, mid});
     MoveResult edge = try_move(*state, mover, near_right, {0.1f, 0.0f});
     CHECK(edge.blocked);
     CHECK_NEAR(edge.t, 0.5f, 1e-3f);
-    CHECK_NEAR(edge.new_pos.tile_rel.x, side - half, 1e-3f);
+    CHECK_NEAR(rel_to_tile(*world, edge.new_pos, 12, 11).x, side - half, 1e-3f);
 
     // Same for y: the box's bottom edge hits the wall row at y = 9.
-    const WorldPosition near_bottom = {.abs_tile = {.x = 11, .y = 10, .z = 0}, .tile_rel = {mid, 0.3f}};
+    const WorldPosition near_bottom = at_tile(*world, 11, 10, {mid, 0.3f});
     MoveResult down = try_move(*state, mover, near_bottom, {0.0f, -0.1f});
     CHECK(down.blocked);
-    CHECK_NEAR(down.new_pos.tile_rel.y, half, 1e-3f);
+    CHECK_NEAR(rel_to_tile(*world, down.new_pos, 11, 10).y, half, 1e-3f);
     CHECK_EQ(down.wall_normal, (Vec2{0.0f, 1.0f}));
 }
 
@@ -242,31 +261,31 @@ TEST(try_move_stops_at_entities) {
 
     // A 0.5 m entity in the middle of the room, and movers one tile to its
     // left heading right, past it toward the wall. Absolute x: obstacle
-    // 16.1, start 14.7. The movers themselves sit at tile 0, far away.
-    const WorldPosition middle = {.abs_tile = {.x = 11, .y = 11, .z = 0}, .tile_rel = Vec2::all(mid)};
-    const WorldPosition start = {.abs_tile = {.x = 10, .y = 11, .z = 0}, .tile_rel = Vec2::all(mid)};
+    // 16.1, start 14.7. The movers themselves sit far away.
+    const WorldPosition middle = at_tile(*world, 11, 11, Vec2::all(mid));
+    const WorldPosition start = at_tile(*world, 10, 11, Vec2::all(mid));
     const Entity obstacle = add_test_entity(*state, middle, Vec2::all(0.5f));
-    const Entity point = add_test_entity(*state, {}, k_point_dim);
-    const Entity mover = add_test_entity(*state, {}, Vec2::all(0.5f));
+    const Entity point = add_test_entity(*state, k_far_away, k_point_dim);
+    const Entity mover = add_test_entity(*state, k_far_away, Vec2::all(0.5f));
 
     // A point stops half the obstacle's width short of its center: at
     // 15.85, 1.15 of the 2.0 move. It's hit before the wall behind it.
     MoveResult hit = try_move(*state, point, start, {2.0f, 0.0f});
     CHECK(hit.blocked);
     CHECK_NEAR(hit.t, 0.575f, 1e-3f);
-    CHECK_EQ(hit.new_pos.abs_tile.x, 11);
-    CHECK_NEAR(hit.new_pos.tile_rel.x, 0.45f, 1e-3f);
+    CHECK_EQ(tile_of(*world, hit.new_pos).x, 11);
+    CHECK_NEAR(rel_to_tile(*world, hit.new_pos, 11, 11).x, 0.45f, 1e-3f);
     CHECK_EQ(hit.wall_normal, (Vec2{-1.0f, 0.0f}));
 
     // A mover with its own size stops half of both sizes short: at 15.6.
     MoveResult sized = try_move(*state, mover, start, {2.0f, 0.0f});
     CHECK(sized.blocked);
     CHECK_NEAR(sized.t, 0.45f, 1e-3f);
-    CHECK_NEAR(sized.new_pos.tile_rel.x, 0.2f, 1e-3f);
+    CHECK_NEAR(rel_to_tile(*world, sized.new_pos, 11, 11).x, 0.2f, 1e-3f);
 
     // Passing 1 m above it: further than half of both sizes (0.5), so it's
     // missed.
-    const WorldPosition above = {.abs_tile = {.x = 10, .y = 12, .z = 0}, .tile_rel = {mid, 0.3f}};
+    const WorldPosition above = at_tile(*world, 10, 12, {mid, 0.3f});
     CHECK(!try_move(*state, mover, above, {1.0f, 0.0f}).blocked);
 
     // Overlapping it, as two players spawned on the same spot are: only
@@ -286,9 +305,9 @@ TEST(try_move_stops_at_entities) {
     mover.low->collides = true;
 
     // An entity on another level isn't in the way.
-    obstacle.low->pos.abs_tile.z = 1;
+    obstacle.low->pos.chunk.z = 1;
     CHECK(!try_move(*state, mover, start, {1.0f, 0.0f}).blocked);
-    obstacle.low->pos.abs_tile.z = 0;
+    obstacle.low->pos.chunk.z = 0;
 
     // Only high entities collide: once demoted, it's out of the way.
     make_entity_low(*state, obstacle.low_index);
@@ -309,20 +328,20 @@ TEST(add_wall_blocks_like_a_wall_tile) {
     const Entity wall = get_entity(*state, state->low_entity_count - 1);
     CHECK(wall.low->type == EntityType::Wall);
     CHECK(wall.low->collides);
-    CHECK_EQ(wall.low->pos.abs_tile.x, 12);
-    CHECK_EQ(wall.low->pos.tile_rel, Vec2::all(mid));
+    CHECK_EQ(tile_of(*world, wall.low->pos).x, 12);
+    CHECK_NEAR(rel_to_tile(*world, wall.low->pos, 12, 11), Vec2::all(mid), 1e-5f);
     CHECK_EQ(wall.low->collision_dim, Vec2::all(side));
     make_entity_high(*state, wall.low_index);
 
     // From the middle of tile 10 (x 14.7) toward the wall entity's left face
     // at 16.8, 2.1 of the 3.0 move, before the wall tiles at 18.2.
-    const Entity point = add_test_entity(*state, {}, k_point_dim);
-    const WorldPosition start = {.abs_tile = {.x = 10, .y = 11, .z = 0}, .tile_rel = Vec2::all(mid)};
+    const Entity point = add_test_entity(*state, k_far_away, k_point_dim);
+    const WorldPosition start = at_tile(*world, 10, 11, Vec2::all(mid));
     MoveResult move = try_move(*state, point, start, {3.0f, 0.0f});
     CHECK(move.blocked);
     CHECK_NEAR(move.t, 0.7f, 1e-3f);
-    CHECK_EQ(move.new_pos.abs_tile.x, 11);
-    CHECK_NEAR(move.new_pos.tile_rel.x, side, 1e-3f);
+    CHECK_EQ(tile_of(*world, move.new_pos).x, 11);
+    CHECK_NEAR(rel_to_tile(*world, move.new_pos, 11, 11).x, side, 1e-3f);
     CHECK_EQ(move.wall_normal, (Vec2{-1.0f, 0.0f}));
 }
 
@@ -343,7 +362,7 @@ TEST(stairs_trigger_on_stepping_onto_them) {
     CHECK(!up.low->collides);
 
     auto at = [&](i32 tile_x, f32 rel_x) {
-        return WorldPosition{.abs_tile = {.x = tile_x, .y = 11, .z = 0}, .tile_rel = {rel_x, mid}};
+        return at_tile(state->world, tile_x, 11, {rel_x, mid});
     };
     // Onto them from the left: up a level. Onto the down stairs: down.
     CHECK_EQ(stairs_level_change(*state, at(10, mid), at(11, 0.1f)), 1);
@@ -357,14 +376,14 @@ TEST(stairs_trigger_on_stepping_onto_them) {
     // Stairs on another level don't count, nor do ones that aren't high.
     WorldPosition upstairs_from = at(10, mid);
     WorldPosition upstairs_to = at(11, 0.1f);
-    upstairs_from.abs_tile.z = 1;
-    upstairs_to.abs_tile.z = 1;
+    upstairs_from.chunk.z = 1;
+    upstairs_to.chunk.z = 1;
     CHECK_EQ(stairs_level_change(*state, upstairs_from, upstairs_to), 0);
     make_entity_low(*state, up.low_index);
     CHECK_EQ(stairs_level_change(*state, at(10, mid), at(11, 0.1f)), 0);
 
     // They don't block movement.
-    const Entity point = add_test_entity(*state, {}, k_point_dim);
+    const Entity point = add_test_entity(*state, k_far_away, k_point_dim);
     make_entity_high(*state, up.low_index);
     CHECK(!try_move(*state, point, at(10, mid), {side, 0.0f}).blocked);
 }
@@ -387,7 +406,7 @@ TEST(entities_track_their_chunk) {
     defer(std::free(state));
     World& world = state->world;
 
-    const WorldPosition start = {.abs_tile = {.x = 15, .y = 3, .z = 0}, .tile_rel = tile_center(world)};
+    const WorldPosition start = world_pos_from_tile(world, {.x = 15, .y = 3, .z = 0});
     const u32 hero = add_entity(*state, EntityType::Hero, start);
     CHECK_EQ(count_in_chunk(world, 0, 0, 0, hero), 1);
 
@@ -398,15 +417,15 @@ TEST(entities_track_their_chunk) {
 
     // Into the next chunk over.
     const WorldPosition next_chunk = world_pos_offset(world, start, {world.tile_side_in_meters, 0.0f});
-    CHECK_EQ(next_chunk.abs_tile.x, 16);
+    CHECK_EQ(tile_of(world, next_chunk).x, 16);
     set_entity_pos(*state, hero, next_chunk);
     CHECK_EQ(count_in_chunk(world, 0, 0, 0, hero), 0);
     CHECK_EQ(count_in_chunk(world, 1, 0, 0, hero), 1);
-    CHECK(state->low_entities[hero].pos.abs_tile.x == 16);
+    CHECK_EQ(state->low_entities[hero].pos.chunk.x, 1);
 
     // Up a level, same x and y: a different chunk.
     WorldPosition upstairs = next_chunk;
-    upstairs.abs_tile.z = 1;
+    upstairs.chunk.z = 1;
     set_entity_pos(*state, hero, upstairs);
     CHECK_EQ(count_in_chunk(world, 1, 0, 0, hero), 0);
     CHECK_EQ(count_in_chunk(world, 1, 0, 1, hero), 1);
@@ -420,8 +439,8 @@ TEST(chunk_entity_blocks_grow_shrink_and_reuse) {
     World& world = state->world;
 
     constexpr u32 count = 3 * k_entities_per_block + 5;
-    const WorldPosition here = {.abs_tile = {.x = 2, .y = 2, .z = 0}};
-    const WorldPosition there = {.abs_tile = {.x = 40, .y = 2, .z = 0}};  // chunk (2, 0)
+    const WorldPosition here = world_pos_from_tile(world, {.x = 2, .y = 2, .z = 0});
+    const WorldPosition there = world_pos_from_tile(world, {.x = 40, .y = 2, .z = 0});  // chunk (2, 0)
     u32 indices[count];
     for (u32 i = 0; i < count; i++) {
         indices[i] = add_entity(*state, EntityType::Wall, here);

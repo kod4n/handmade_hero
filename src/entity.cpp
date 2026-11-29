@@ -93,10 +93,7 @@ static void make_entity_low(GameState& state, u32 low_index) {
 // centered on it and exactly its size. Returns it, or an empty handle if
 // out of low slots, which asserts (raise k_max_entities).
 static Entity add_tile_entity(GameState& state, EntityType type, i32 abs_tile_x, i32 abs_tile_y, i32 abs_tile_z) {
-    const WorldPosition pos = {
-        .abs_tile = {.x = abs_tile_x, .y = abs_tile_y, .z = abs_tile_z},
-        .tile_rel = tile_center(state.world),
-    };
+    const WorldPosition pos = world_pos_from_tile(state.world, {.x = abs_tile_x, .y = abs_tile_y, .z = abs_tile_z});
     const Entity entity = get_entity(state, add_entity(state, type, pos));
     assert(entity.low);
     if (!entity.low) {
@@ -140,7 +137,7 @@ static i32 stairs_level_change(GameState& state, const WorldPosition& old_pos, c
     for (u32 high_index = 1; high_index < state.high_entity_count; high_index++) {
         const LowEntity& stairs = state.low_entities[state.high_entities[high_index].low_index];
         if ((stairs.type != EntityType::StairsUp && stairs.type != EntityType::StairsDown)
-            || stairs.pos.abs_tile.z != new_pos.abs_tile.z) {
+            || stairs.pos.chunk.z != new_pos.chunk.z) {
             continue;
         }
         if (in_box(state.world, new_pos, stairs.pos, stairs.collision_dim)
@@ -222,7 +219,7 @@ static void test_box(Vec2 rel, Vec2 delta, Vec2 min_corner, Vec2 max_corner, Mov
 MoveResult try_move(GameState& state, const Entity& mover, const WorldPosition& from, Vec2 delta) {
     const World& world = state.world;
     const Vec2 collision_dim = mover.low->collision_dim;
-    const i32 abs_tile_z = from.abs_tile.z;
+    const i32 level = from.chunk.z;
 
     MoveResult res = {.t = 1.0f};
 
@@ -232,7 +229,7 @@ MoveResult try_move(GameState& state, const Entity& mover, const WorldPosition& 
         for (u32 high_index = 1; high_index < state.high_entity_count; high_index++) {
             const u32 other_index = state.high_entities[high_index].low_index;
             const LowEntity& other = state.low_entities[other_index];
-            if (other_index == mover.low_index || !other.collides || other.pos.abs_tile.z != abs_tile_z) {
+            if (other_index == mover.low_index || !other.collides || other.pos.chunk.z != level) {
                 continue;
             }
             const Vec2 grown_half = 0.5f * (other.collision_dim + collision_dim);

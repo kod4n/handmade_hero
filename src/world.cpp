@@ -1,11 +1,21 @@
 #pragma once
 #include "arena.h"
+#include "intrinsics.h"
 #include "world.h"
 #include "vec.h"
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 
 namespace hh {
+
+// Sets the world's scale. Leaves the chunk table alone: zeroed, it's empty.
+void init_world(World& world, f32 tile_side_in_meters, f32 tile_side_in_pixels) {
+    world.tile_side_in_meters = tile_side_in_meters;
+    world.chunk_side_in_meters = static_cast<f32>(k_tiles_per_chunk) * tile_side_in_meters;
+    world.tile_side_in_pixels = tile_side_in_pixels;
+    world.meters_to_pixels = tile_side_in_pixels / tile_side_in_meters;
+}
 
 // Finds the chunk at pos. If it doesn't exist yet, creates it, with an empty
 // entity block, from `arena` when one is given, and returns null otherwise.
@@ -121,42 +131,76 @@ void change_entity_location(
     add_entity_to_chunk(arena, world, low_index, new_pos);
 }
 
-// Carries an out-of-range offset within a tile into the absolute tile
-// coordinate. Carrying into the next chunk falls out of the bit layout,
-// including below tile 0 into negative chunks.
-static void recanonicalize_coord(f32 tile_side, i32& tile, f32& tile_rel) {
-    i32 carry = static_cast<i32>(floorf(tile_rel / tile_side));
-    tile += carry;
-    tile_rel -= static_cast<f32>(carry) * tile_side;
-    // A tiny negative tile_rel can round up to exactly tile_side above.
-    if (tile_rel >= tile_side) {
-        tile++;
-        tile_rel -= tile_side;
+// Carries an offset that left its chunk into the chunk coordinate, so it
+// ends up in -half <= offset < half. Half-open, so a point on the edge
+// between two chunks is in exactly one: the one above.
+static void recanonicalize_coord(f32 chunk_side, i32& chunk, f32& offset) {
+    const f32 half = 0.5f * chunk_side;
+    const i32 carry = static_cast<i32>(floorf((offset + half) / chunk_side));
+    chunk += carry;
+    offset -= static_cast<f32>(carry) * chunk_side;
+    // Rounding in the divide or the subtract can leave it just past either end.
+    if (offset >= half) {
+        chunk++;
+        offset -= chunk_side;
+    } else if (offset < -half) {
+        chunk--;
+        offset += chunk_side;
     }
 
-    assert(tile_rel >= 0.0f && tile_rel < tile_side);
+    assert(-half <= offset && offset < half);
 }
 
 WorldPosition world_pos_offset(const World& world, WorldPosition pos, Vec2 delta) {
-    pos.tile_rel += delta;
-    recanonicalize_coord(world.tile_side_in_meters, pos.abs_tile.x, pos.tile_rel.x);
-    recanonicalize_coord(world.tile_side_in_meters, pos.abs_tile.y, pos.tile_rel.y);
+    pos.offset += delta;
+    recanonicalize_coord(world.chunk_side_in_meters, pos.chunk.x, pos.offset.x);
+    recanonicalize_coord(world.chunk_side_in_meters, pos.chunk.y, pos.offset.y);
     return pos;
 }
 
 // a - b, in meters, within a level: z is ignored.
 Vec2 world_pos_diff(const World& world, const WorldPosition& a, const WorldPosition& b) {
-    const Vec2 d_tiles = {
-        .x = static_cast<f32>(a.abs_tile.x - b.abs_tile.x),
-        .y = static_cast<f32>(a.abs_tile.y - b.abs_tile.y),
-    };
-    return world.tile_side_in_meters * d_tiles + (a.tile_rel - b.tile_rel);
+    const Vec2 d_chunks = vec_cast<f32>(vec_xy(a.chunk) - vec_xy(b.chunk));
+    return world.chunk_side_in_meters * d_chunks + (a.offset - b.offset);
 }
 
-// The tile_rel of a tile's center. tile_rel is measured from the tile's
-// bottom-left corner, so this is half a tile in from it on both axes.
-Vec2 tile_center(const World& world) {
-    return Vec2::all(0.5f * world.tile_side_in_meters);
+// The point tile_rel meters from the bottom-left corner of absolute tile
+// abs_tile, z being the level. Only world generation thinks in tiles; this is
+// where they turn into positions. Tiles line up with chunks: tile 0 of a chunk
+// starts at its bottom-left corner, and floor_div puts tile -1 in chunk -1.
+// The same tile always gives bit-identical results, so rendering can draw
+// shared tile edges from it without seams.
+WorldPosition world_pos_from_tile(const World& world, Vec3i abs_tile, Vec2 tile_rel) {
+    const WorldPosition chunk_center = {
+        .chunk =
+            {
+                .x = floor_div(abs_tile.x, k_tiles_per_chunk),
+                .y = floor_div(abs_tile.y, k_tiles_per_chunk),
+                .z = abs_tile.z,
+            },
+        .offset = {},
+    };
+    const Vec2 tile_in_chunk = vec_cast<f32>(vec_xy(abs_tile) - vec_xy(chunk_center.chunk) * k_tiles_per_chunk);
+    const Vec2 from_chunk_corner = world.tile_side_in_meters * tile_in_chunk + tile_rel;
+    return world_pos_offset(world, chunk_center, from_chunk_corner - Vec2::all(0.5f * world.chunk_side_in_meters));
+}
+
+// The center of absolute tile abs_tile: where tile entities and spawn points
+// go. Pass a tile_rel of {} for the tile's bottom-left corner instead.
+WorldPosition world_pos_from_tile(const World& world, Vec3i abs_tile) {
+    return world_pos_from_tile(world, abs_tile, Vec2::all(0.5f * world.tile_side_in_meters));
+}
+
+// The absolute tile pos is in: the inverse of world_pos_from_tile. A point
+// within float error of a tile edge may land in either tile, so use it for
+// points well inside one, like a tile entity's center.
+Vec3i tile_from_world_pos(const World& world, const WorldPosition& pos) {
+    auto axis = [&](i32 chunk, f32 offset) {
+        const f32 from_corner = offset + 0.5f * world.chunk_side_in_meters;
+        const i32 tile = static_cast<i32>(floorf(from_corner / world.tile_side_in_meters));
+        return chunk * k_tiles_per_chunk + std::clamp(tile, 0, k_tiles_per_chunk - 1);
+    };
+    return {.x = axis(pos.chunk.x, pos.offset.x), .y = axis(pos.chunk.y, pos.offset.y), .z = pos.chunk.z};
 }
 
 }  // namespace hh

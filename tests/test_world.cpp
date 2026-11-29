@@ -12,86 +12,127 @@ using namespace hh;
 // World is too big for the stack, so it lives on the heap. Zeroed is empty.
 static World* make_world() {
     World* world = static_cast<World*>(std::calloc(1, sizeof(World)));
-    world->tile_side_in_meters = k_tile_side_in_meters;
-    world->tile_side_in_pixels = k_tile_side_in_pixels;
-    world->meters_to_pixels = k_tile_side_in_pixels / k_tile_side_in_meters;
+    init_world(*world, k_tile_side_in_meters, k_tile_side_in_pixels);
     return world;
 }
 
 static bool is_canonical(const World& world, const WorldPosition& pos) {
-    const f32 side = world.tile_side_in_meters;
-    return pos.tile_rel.x >= 0.0f && pos.tile_rel.x < side && pos.tile_rel.y >= 0.0f && pos.tile_rel.y < side;
+    const f32 half = 0.5f * world.chunk_side_in_meters;
+    return -half <= pos.offset.x && pos.offset.x < half && -half <= pos.offset.y && pos.offset.y < half;
 }
 
-TEST(chunk_position_floors_into_chunks) {
-    const ChunkPosition last_in_chunk = get_chunk_position(Vec3i{15, 15, 3});
-    CHECK_EQ(last_in_chunk.chunk.x, 0);
-    CHECK_EQ(last_in_chunk.chunk.y, 0);
-    CHECK_EQ(last_in_chunk.chunk.z, 3);  // z isn't chunked
-
-    const ChunkPosition first_in_next = get_chunk_position(Vec3i{16, 33, 0});
-    CHECK_EQ(first_in_next.chunk.x, 1);
-    CHECK_EQ(first_in_next.chunk.y, 2);
-
-    // Negative tiles floor into the chunk below 0.
-    const ChunkPosition minus_one = get_chunk_position(Vec3i{-1, -16, -2});
-    CHECK_EQ(minus_one.chunk.x, -1);
-    CHECK_EQ(minus_one.chunk.y, -1);
-    CHECK_EQ(minus_one.chunk.z, -2);
-
-    const ChunkPosition minus_seventeen = get_chunk_position(Vec3i{-17, 0, 0});
-    CHECK_EQ(minus_seventeen.chunk.x, -2);
-}
-
-TEST(world_pos_offset_carries_into_neighbor_tiles) {
+TEST(world_pos_from_tile_floors_into_chunks) {
     World* world = make_world();
     defer(std::free(world));
     const f32 side = world->tile_side_in_meters;
-    const WorldPosition start = {.abs_tile = {.x = 5, .y = 5, .z = 0}, .tile_rel = {0.7f, 0.7f}};
+    const f32 half_chunk = 0.5f * world->chunk_side_in_meters;
+
+    // Tile 0 starts at the chunk's bottom-left corner; tile 15 is its last.
+    const WorldPosition first = world_pos_from_tile(*world, {0, 0, 3}, {});
+    CHECK((first.chunk == Vec3i{0, 0, 3}));  // z isn't chunked
+    CHECK_EQ(first.offset, Vec2::all(-half_chunk));
+    const WorldPosition last = world_pos_from_tile(*world, {15, 15, 0});
+    CHECK((last.chunk == Vec3i{0, 0, 0}));
+    CHECK_NEAR(last.offset, Vec2::all(half_chunk - 0.5f * side), 1e-5f);
+
+    const WorldPosition next = world_pos_from_tile(*world, {16, 33, 0}, {});
+    CHECK((next.chunk == Vec3i{1, 2, 0}));
+    CHECK_NEAR(next.offset, (Vec2{-half_chunk, -half_chunk + side}), 1e-5f);
+
+    // Negative tiles floor into the chunks below 0.
+    CHECK((world_pos_from_tile(*world, {-1, -16, -2}).chunk == Vec3i{-1, -1, -2}));
+    CHECK((world_pos_from_tile(*world, {-17, 0, 0}).chunk == Vec3i{-2, 0, 0}));
+
+    // A tile_rel past the tile carries on into the next ones.
+    const WorldPosition carried = world_pos_from_tile(*world, {15, 0, 0}, {side, 0.0f});
+    CHECK_EQ(carried.chunk.x, 1);
+    CHECK(is_canonical(*world, carried));
+}
+
+// Every tile's center maps back to that tile, across chunk edges and the origin.
+TEST(tile_from_world_pos_inverts_world_pos_from_tile) {
+    World* world = make_world();
+    defer(std::free(world));
+    bool ok = true;
+    for (i32 y = -40; y <= 40; y++) {
+        for (i32 x = -40; x <= 40; x++) {
+            const Vec3i tile = {x, y, 1};
+            ok = ok && tile_from_world_pos(*world, world_pos_from_tile(*world, tile)) == tile;
+        }
+    }
+    CHECK(ok);
+}
+
+// Tile edges are where they'd be laid end to end, including across chunks.
+TEST(world_pos_from_tile_spaces_tiles_evenly) {
+    World* world = make_world();
+    defer(std::free(world));
+    const f32 side = world->tile_side_in_meters;
+    const WorldPosition origin = world_pos_from_tile(*world, {});
+    for (i32 x : {-33, -17, -16, -1, 1, 15, 16, 17, 40}) {
+        const Vec2 d = world_pos_diff(*world, world_pos_from_tile(*world, {x, -x, 0}), origin);
+        CHECK_NEAR(d, (Vec2{static_cast<f32>(x) * side, static_cast<f32>(-x) * side}), 1e-4f);
+    }
+}
+
+TEST(world_pos_offset_carries_into_neighbor_chunks) {
+    World* world = make_world();
+    defer(std::free(world));
+    const f32 chunk = world->chunk_side_in_meters;
+    const f32 half = 0.5f * chunk;
+    const WorldPosition start = {.chunk = {5, 5, 0}, .offset = {half - 0.3f, 0.7f}};
 
     WorldPosition right = world_pos_offset(*world, start, {1.0f, 0.0f});
-    CHECK_EQ(right.abs_tile.x, 6);
-    CHECK_NEAR(right.tile_rel.x, 0.3f, 1e-5f);
-    CHECK_EQ(right.abs_tile.y, 5);  // the other axis is untouched
-    CHECK_EQ(right.tile_rel.y, start.tile_rel.y);
+    CHECK_EQ(right.chunk.x, 6);
+    CHECK_NEAR(right.offset.x, -half + 0.7f, 1e-5f);
+    CHECK_EQ(right.chunk.y, 5);  // the other axis is untouched
+    CHECK_EQ(right.offset.y, start.offset.y);
 
-    WorldPosition left = world_pos_offset(*world, start, {-1.0f, 0.0f});
-    CHECK_EQ(left.abs_tile.x, 4);
-    CHECK_NEAR(left.tile_rel.x, 1.1f, 1e-5f);
+    WorldPosition within = world_pos_offset(*world, start, {-1.0f, 0.0f});
+    CHECK_EQ(within.chunk.x, 5);
+    CHECK_NEAR(within.offset.x, half - 1.3f, 1e-5f);
 
-    WorldPosition far_up = world_pos_offset(*world, start, {0.0f, 5.0f * side + 0.2f});
-    CHECK_EQ(far_up.abs_tile.y, 10);
-    CHECK_NEAR(far_up.tile_rel.y, 0.9f, 1e-5f);
+    WorldPosition far_up = world_pos_offset(*world, start, {0.0f, 5.0f * chunk + 0.2f});
+    CHECK_EQ(far_up.chunk.y, 10);
+    CHECK_NEAR(far_up.offset.y, 0.9f, 1e-4f);
 
-    WorldPosition far_down = world_pos_offset(*world, start, {0.0f, -3.0f * side});
-    CHECK_EQ(far_down.abs_tile.y, 2);
-    CHECK_NEAR(far_down.tile_rel.y, 0.7f, 1e-5f);
+    WorldPosition far_down = world_pos_offset(*world, start, {0.0f, -3.0f * chunk});
+    CHECK_EQ(far_down.chunk.y, 2);
+    CHECK_NEAR(far_down.offset.y, 0.7f, 1e-4f);
 
-    // Landing exactly on the boundary belongs to the next tile.
-    WorldPosition on_edge = world_pos_offset(*world, {.abs_tile = {.x = 5}}, {side, 0.0f});
-    CHECK_EQ(on_edge.abs_tile.x, 6);
-    CHECK_EQ(on_edge.tile_rel.x, 0.0f);
+    // Landing exactly on the edge belongs to the chunk above it.
+    WorldPosition on_edge = world_pos_offset(*world, {.chunk = {5, 0, 0}}, {half, 0.0f});
+    CHECK_EQ(on_edge.chunk.x, 6);
+    CHECK_EQ(on_edge.offset.x, -half);
 }
 
 TEST(world_pos_offset_tiny_negative_stays_canonical) {
     World* world = make_world();
     defer(std::free(world));
+    const f32 half = 0.5f * world->chunk_side_in_meters;
+    const WorldPosition bottom_edge = {.chunk = {5, 0, 0}, .offset = {-half, 0.0f}};
 
-    // -1e-8 + 1.4 rounds to exactly 1.4f: the case recanonicalize_coord
-    // corrects after the floor.
-    WorldPosition pos = world_pos_offset(*world, {.abs_tile = {.x = 5}}, {-1e-8f, 0.0f});
+    // Just below the chunk's bottom edge: carried into the chunk below, at
+    // its top.
+    WorldPosition pos = world_pos_offset(*world, bottom_edge, {-1e-6f, 0.0f});
     CHECK(is_canonical(*world, pos));
-    CHECK_EQ(pos.abs_tile.x, 5);
-    CHECK_EQ(pos.tile_rel.x, 0.0f);
+    CHECK_EQ(pos.chunk.x, 4);
+
+    // Too small to change -half at all: it stays put.
+    pos = world_pos_offset(*world, bottom_edge, {-1e-8f, 0.0f});
+    CHECK(is_canonical(*world, pos));
+    CHECK_EQ(pos.chunk.x, 5);
+    CHECK_EQ(pos.offset.x, -half);
 }
 
 TEST(world_pos_offset_left_of_zero_goes_negative) {
     World* world = make_world();
     defer(std::free(world));
+    const f32 half = 0.5f * world->chunk_side_in_meters;
 
-    WorldPosition pos = world_pos_offset(*world, {.tile_rel = {0.5f, 0.5f}}, {-1.0f, 0.0f});
-    CHECK_EQ(pos.abs_tile.x, -1);
-    CHECK_NEAR(pos.tile_rel.x, 0.9f, 1e-5f);
+    WorldPosition pos = world_pos_offset(*world, {.offset = {-half + 0.5f, 0.0f}}, {-1.0f, 0.0f});
+    CHECK_EQ(pos.chunk.x, -1);
+    CHECK_NEAR(pos.offset.x, half - 0.5f, 1e-5f);
     CHECK(is_canonical(*world, pos));
 }
 
@@ -100,9 +141,11 @@ TEST(negative_tiles_get_their_own_chunks) {
     defer(std::free(world));
     Arena arena = make_test_arena();
 
-    // Tile (-1, -1) and tile (15, 15) share their low bits but not a chunk.
-    WorldChunk* neg_chunk = get_world_chunk(*world, get_chunk_position(Vec3i{-1, -1, 0}), &arena);
-    WorldChunk* pos_chunk = get_world_chunk(*world, get_chunk_position(Vec3i{15, 15, 0}), &arena);
+    // Tile (-1, -1) and tile (15, 15) are in different chunks.
+    const ChunkPosition neg = get_chunk_position(world_pos_from_tile(*world, {-1, -1, 0}));
+    const ChunkPosition pos = get_chunk_position(world_pos_from_tile(*world, {15, 15, 0}));
+    WorldChunk* neg_chunk = get_world_chunk(*world, neg, &arena);
+    WorldChunk* pos_chunk = get_world_chunk(*world, pos, &arena);
     CHECK(neg_chunk != nullptr && pos_chunk != nullptr && neg_chunk != pos_chunk);
     CHECK_EQ(neg_chunk->pos.chunk.x, -1);
     CHECK_EQ(neg_chunk->pos.chunk.y, -1);
@@ -113,15 +156,15 @@ TEST(random_walk_stays_canonical_and_tracks_distance) {
     World* world = make_world();
     defer(std::free(world));
 
-    // Starts at tile 0, so the walk crosses into negative tiles and back.
-    const WorldPosition start = {.tile_rel = {0.1f, 1.3f}};
+    // Starts in chunk 0, so the walk crosses into negative chunks and back.
+    const WorldPosition start = {.offset = {0.1f, 1.3f}};
     WorldPosition pos = start;
     double total_dx = 0.0;
     double total_dy = 0.0;
     bool canonical = true;
     RandomSeries series = {.index = 3};
     for (int i = 0; i < 10000; i++) {
-        // Steps up to 10 m either way, several tiles at once.
+        // Steps up to 10 m either way, so some cross a chunk edge.
         const f32 dx = static_cast<f32>(static_cast<i32>(random_choice(series, 2001)) - 1000) / 100.0f;
         const f32 dy = static_cast<f32>(static_cast<i32>(random_choice(series, 2001)) - 1000) / 100.0f;
         pos = world_pos_offset(*world, pos, {dx, dy});
@@ -139,28 +182,28 @@ TEST(random_walk_stays_canonical_and_tracks_distance) {
 TEST(world_pos_diff_is_signed) {
     World* world = make_world();
     defer(std::free(world));
-    const f32 side = world->tile_side_in_meters;
+    const f32 chunk = world->chunk_side_in_meters;
 
-    const WorldPosition a = {.abs_tile = {.x = 7, .y = 3}, .tile_rel = {0.2f, 0.5f}};
-    const WorldPosition b = {.abs_tile = {.x = 5, .y = 4}, .tile_rel = {1.0f, 0.5f}};
+    const WorldPosition a = {.chunk = {7, 3, 0}, .offset = {0.2f, 0.5f}};
+    const WorldPosition b = {.chunk = {5, 4, 0}, .offset = {1.0f, 0.5f}};
 
     Vec2 ab = world_pos_diff(*world, a, b);
-    CHECK_NEAR(ab.x, 2.0f * side - 0.8f, 1e-5f);
-    CHECK_NEAR(ab.y, -side, 1e-5f);
+    CHECK_NEAR(ab.x, 2.0f * chunk - 0.8f, 1e-5f);
+    CHECK_NEAR(ab.y, -chunk, 1e-5f);
 
     Vec2 ba = world_pos_diff(*world, b, a);
     CHECK_NEAR(ba.x, -ab.x, 1e-5f);
     CHECK_NEAR(ba.y, -ab.y, 1e-5f);
 
-    // Across the origin: tile -1 is one tile left of tile 0.
-    const WorldPosition minus_one = {.abs_tile = {.x = -1}, .tile_rel = {0.5f, 0.0f}};
-    const WorldPosition one = {.abs_tile = {.x = 1}, .tile_rel = {0.5f, 0.0f}};
-    CHECK_NEAR(world_pos_diff(*world, minus_one, one).x, -2.0f * side, 1e-5f);
-    CHECK_NEAR(world_pos_diff(*world, one, minus_one).x, 2.0f * side, 1e-5f);
+    // Across the origin: chunk -1 is one chunk left of chunk 0.
+    const WorldPosition minus_one = {.chunk = {-1, 0, 0}, .offset = {0.5f, 0.0f}};
+    const WorldPosition one = {.chunk = {1, 0, 0}, .offset = {0.5f, 0.0f}};
+    CHECK_NEAR(world_pos_diff(*world, minus_one, one).x, -2.0f * chunk, 1e-5f);
+    CHECK_NEAR(world_pos_diff(*world, one, minus_one).x, 2.0f * chunk, 1e-5f);
 
     // z is ignored.
     WorldPosition other_level = a;
-    other_level.abs_tile.z = 9;
+    other_level.chunk.z = 9;
     CHECK_NEAR(world_pos_diff(*world, other_level, a).x, 0.0f, 0.0f);
 }
 

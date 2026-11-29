@@ -89,6 +89,14 @@ template <std::floating_point T>
 inline T length(TVec2<T> v) {
     return std::sqrt(length_sq(v));
 }
+// Converts each component, e.g. vec_cast<f32>(tile) for a Vec2i in meters.
+template <typename To, typename From>
+inline constexpr TVec2<To> vec_cast(TVec2<From> v) {
+    return {
+        .x = static_cast<To>(v.x),
+        .y = static_cast<To>(v.y),
+    };
+}
 
 template <typename T>
 struct TVec3 {
@@ -169,6 +177,14 @@ inline constexpr T length_sq(TVec3<T> v) {
 template <std::floating_point T>
 inline T length(TVec3<T> v) {
     return std::sqrt(length_sq(v));
+}
+// The x and y components, dropping z.
+template <typename T>
+inline constexpr TVec2<T> vec_xy(TVec3<T> v) {
+    return {
+        .x = v.x,
+        .y = v.y,
+    };
 }
 
 template <typename T>

@@ -11,12 +11,10 @@ inline constexpr u8 k_screen_tile_rows = 9;
 inline constexpr f32 k_tile_side_in_meters = 1.4f;
 inline constexpr f32 k_tile_side_in_pixels = 60.0f;
 
-// Chunks are k_chunk_dim x k_chunk_dim tiles. An absolute tile coordinate
-// keeps the chunk index in its high bits and the tile within the chunk in
-// its low k_chunk_shift bits. Coordinates are signed, so the arithmetic shift
-// floors: tile -1 is tile 15 of chunk -1.
-inline constexpr u32 k_chunk_shift = 4;
-inline constexpr u32 k_chunk_dim = 1u << k_chunk_shift;
+// Chunks are k_tiles_per_chunk x k_tiles_per_chunk tiles
+// (World::chunk_side_in_meters on a side). Positions are kept per chunk (see WorldPosition); tiles exist only
+// while generating the world, which places things through world_pos_from_tile.
+inline constexpr i32 k_tiles_per_chunk = 16;
 
 // Chunks live in a hash table keyed on their chunk coordinate and are only
 // allocated once something is put in them, so storage scales with the parts
@@ -41,27 +39,12 @@ struct WorldEntityBlock {
     WorldEntityBlock* next;
 };
 
-// Which chunk an absolute tile coordinate is in. Both are Vec3i, so chunk
-// coordinates get their own type: passing a tile coordinate where a chunk is
-// expected is then a compile error, not a lookup of the wrong chunk.
-// z isn't chunked: every level has its own chunks, so chunk.z is the absolute
-// tile z.
+// A chunk coordinate, the key chunks are looked up by. z isn't chunked: every
+// level has its own chunks, so chunk.z is the level.
 struct ChunkPosition {
     Vec3i chunk;
     constexpr bool operator==(const ChunkPosition&) const = default;
 };
-
-// Negative coordinates floor into the chunk below: >> on a signed value is
-// an arithmetic shift (defined since C++20), so tile -1 is in chunk -1.
-inline constexpr ChunkPosition get_chunk_position(Vec3i abs_tile) {
-    return {
-        .chunk = {
-            .x = abs_tile.x >> k_chunk_shift,
-            .y = abs_tile.y >> k_chunk_shift,
-            .z = abs_tile.z,
-        }
-    };
-}
 
 struct WorldChunk {
     bool in_use;  // false marks an unused hash slot; every coordinate, (0, 0, 0) included, is valid
@@ -74,6 +57,7 @@ struct WorldChunk {
 // pixels, via meters_to_pixels.
 struct World {
     f32 tile_side_in_meters;
+    f32 chunk_side_in_meters;  // k_tiles_per_chunk tiles
     f32 tile_side_in_pixels;
     f32 meters_to_pixels;
     // The first chunk of each chain lives inline; the rest come from the arena.
@@ -84,21 +68,22 @@ struct World {
     WorldEntityBlock* first_free;
 };
 
-// World y points up: +y is up, both in tile coordinates and in tile_rel.y.
+// World y points up: +y is up, both in chunk coordinates and in offset.y.
 // Only rendering flips it to match the top-down pixel buffer.
 //
-// A position in the world: an absolute tile coordinate (chunk in the high
-// bits, tile within the chunk in the low bits) and the offset within that
-// tile in meters. Coordinates are signed with the origin in the middle, so
-// the world extends in every direction from (0, 0, 0). tile_rel is always in
-// range (0 <= tile_rel < tile side); move with world_pos_offset() so it stays that way.
+// A position in the world: the chunk it's in and the offset from that chunk's
+// center in meters. Coordinates are signed with the origin in the middle, so
+// the world extends in every direction from chunk (0, 0, 0). Offsets are kept
+// in range (-half chunk <= offset < half chunk); move with world_pos_offset()
+// so they stay that way. Measuring from the center rather than a corner keeps
+// the offset small either way, so its floats keep the most precision.
 struct WorldPosition {
-    Vec3i abs_tile;  // z is the level; it changes only through stairs
-    Vec2 tile_rel;
+    Vec3i chunk;  // z is the level; it changes only through stairs
+    Vec2 offset;
 };
 
 inline constexpr ChunkPosition get_chunk_position(const WorldPosition& pos) {
-    return get_chunk_position(pos.abs_tile);
+    return {.chunk = pos.chunk};
 }
 
 }  // namespace hh
