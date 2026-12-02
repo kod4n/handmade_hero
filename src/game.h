@@ -98,6 +98,7 @@ struct GameState {
     u32 high_entity_count;  // slots in use, counting the reserved 0
     World world;
     LoadedBitmap background;
+    LoadedBitmap tree;
     LoadedBitmap hero[static_cast<u32>(Facing::Count)];
 };
 static_assert(ArenaType<GameState>);
